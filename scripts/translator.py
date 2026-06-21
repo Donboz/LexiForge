@@ -993,7 +993,7 @@ async def main_async():
         active_logger = None
 
     if redis_client:
-        await redis_client.close()
+        await redis_client.aclose()
 
     chain.print_stats()
     print("\n\033[1;32mTranslation finished / Çeviri işlemi tamamlandı.\033[0m")

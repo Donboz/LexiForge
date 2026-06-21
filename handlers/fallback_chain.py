@@ -308,7 +308,7 @@ class FallbackChain:
         api_providers = config.get("api_providers", {})
 
         if provider_filter:
-            ordered_keys = [provider_filter]
+            ordered_keys = [k.strip() for k in provider_filter.split(",") if k.strip()]
         elif provider_order:
             ordered_keys = [k for k in provider_order if k in api_providers]
             for k in api_providers:

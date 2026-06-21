@@ -31,6 +31,7 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 from handlers.fallback_chain import FallbackChain, parse_json_response, load_config
+from handlers.run_logger import RunLogger, now_iso, load_json_with_default, save_json_atomic
 
 
 # ─── Redis Helpers / Redis Yardımcıları ────────────────────────────────────────
@@ -66,6 +67,82 @@ def get_enrich_cache_key_sha256(src_lang, tgt_lang, term, definitions):
 
 
 # ─── Helpers / Yardımcılar ─────────────────────────────────────────────────────
+
+def _default_enrich_progress(file_path, src_lang, tgt_lang):
+    return {
+        "version": 1,
+        "source_file": file_path,
+        "source_lang": src_lang,
+        "target_lang": tgt_lang,
+        "total_terms": 0,
+        "processed_keys": [],
+        "failed_keys": [],
+        "stats": {
+            "enriched": 0,
+            "skipped_existing": 0,
+            "deleted_invalid": 0,
+            "failed": 0,
+        },
+        "status": {
+            "state": "IN_PROGRESS",
+            "done": False,
+            "total_terms": 0,
+            "completed_count": 0,
+            "progress_ratio": 0.0,
+        },
+        "started_at": now_iso(),
+        "updated_at": now_iso(),
+    }
+
+
+def load_enrich_progress(progress_path, file_path, source_lang, target_lang):
+    defaults = _default_enrich_progress(file_path, source_lang, target_lang)
+    state = load_json_with_default(progress_path, defaults)
+    if not isinstance(state.get("processed_keys"), list):
+        state["processed_keys"] = []
+    if not isinstance(state.get("failed_keys"), list):
+        state["failed_keys"] = []
+    if not isinstance(state.get("stats"), dict):
+        state["stats"] = defaults["stats"]
+    if not isinstance(state.get("status"), dict):
+        state["status"] = defaults["status"]
+    if not isinstance(state.get("total_terms"), int):
+        state["total_terms"] = 0
+    state["source_file"] = file_path
+    state["source_lang"] = source_lang
+    state["target_lang"] = target_lang
+    state["updated_at"] = now_iso()
+    return state
+
+
+def save_enrich_progress(progress_path, state):
+    state["processed_keys"] = sorted(list(set(state.get("processed_keys", []))))
+    state["failed_keys"] = sorted(list(set(state.get("failed_keys", []))))
+    
+    stats = state.get("stats", {}) or {}
+    total = int(state.get("total_terms") or 0)
+    completed_count = len(state["processed_keys"]) + len(state["failed_keys"])
+    
+    status = state.get("status", {}) or {}
+    status["total_terms"] = total
+    status["completed_count"] = completed_count
+    ratio = round((completed_count / total), 4) if total > 0 else 0.0
+    status["progress_ratio"] = ratio
+    
+    if total > 0 and completed_count >= total:
+        status["state"] = "DONE"
+        status["done"] = True
+    else:
+        status["state"] = "IN_PROGRESS"
+        status["done"] = False
+    
+    state["status"] = status
+    state["updated_at"] = now_iso()
+    save_enrich_progress_dir = os.path.dirname(progress_path)
+    if save_enrich_progress_dir:
+        os.makedirs(save_enrich_progress_dir, exist_ok=True)
+    save_json_atomic(progress_path, state)
+
 
 STOPWORDS = {
     "DE": {"sich", "ein", "eine", "einen", "einem", "einer", "der", "die", "das",
@@ -121,9 +198,11 @@ def find_parent_terms(term_obj, all_terms_by_text, src_lang):
                             break
 
         elif pos == "NOUN":
-            for other_text, other_obj in all_terms_by_text.items():
-                if (other_obj.get("partOfSpeech") or "").strip().upper() == "NOUN" and len(text_lower) > len(other_text) + 2:
-                    if text_lower.endswith(other_text):
+            for i in range(len(text_lower) - 3, 0, -1):
+                suffix = text_lower[-i:]
+                if suffix in all_terms_by_text:
+                    other_obj = all_terms_by_text[suffix]
+                    if (other_obj.get("partOfSpeech") or "").strip().upper() == "NOUN":
                         parents.append(other_obj["term"])
                         break
 
@@ -169,46 +248,6 @@ def save_dict(file_path, terms):
     os.replace(temp_file, file_path)
 
 
-def split_coordinate_terms(terms):
-    NEW_FIELDS = [
-        "partOfSpeech", "gender", "article", "plural", "genitive", "comparative", "superlative",
-        "pastTense", "pastParticiple", "presentParticiple", "auxiliary", "conjugation",
-        "isRegular", "isSeparable", "isReflexive", "verbPrefix", "pronunciation", "syllables",
-        "level", "etymology", "declension", "caseMatrix", "semanticRelations"
-    ]
-    processed_terms = []
-    for item in terms:
-        term_text = item.get("term")
-        if not term_text:
-            processed_terms.append(item)
-            continue
-        
-        pos = (item.get("partOfSpeech") or "").strip().upper()
-        if pos in ("IDIOM", "PHRASE"):
-            processed_terms.append(item)
-            continue
-            
-        raw_parts = re.split(r'[,;/]|\s+(?:und|&|and|ve)\s+', term_text, flags=re.IGNORECASE)
-        parts = [p.strip() for p in raw_parts if p.strip()]
-        
-        should_split = len(parts) > 1 and all(len(p.split()) <= 2 for p in parts)
-        
-        if should_split:
-            print(f"\033[1;35m  [Split] Splitting / Ayrıştırılıyor: '{term_text}' -> {parts}\033[0m")
-            for part in parts:
-                new_item = item.copy()
-                new_item["term"] = part
-                for f in NEW_FIELDS:
-                    if f in new_item:
-                        del new_item[f]
-                if "synonyms" in new_item:
-                    del new_item["synonyms"]
-                if "antonyms" in new_item:
-                    del new_item["antonyms"]
-                processed_terms.append(new_item)
-        else:
-            processed_terms.append(item)
-    return processed_terms
 
 
 def get_batch_enrich_prompt(batch_items, src_lang, tgt_lang, src_name, tgt_name):
@@ -239,11 +278,12 @@ For each entry in the input array, perform the following steps:
    - A standalone single character or punctuation.
    - Contact details (phone numbers, emails, websites, address blocks, social handles).
    - Publisher info or publishing/printing metadata (e.g., "x yayınları", "yayıncılık", "basımevi", copyright warnings, ISBN codes, etc.).
-   If `"isValid": false`, provide a clear explanation in Turkish in the `"reason"` field.
+   - Do NOT mark a term as "isValid": false if it has minor spelling mistakes, typos, or missing/incorrect umlauts (e.g., "Trodeln", "Trodelware"). Instead, keep it as "isValid": true and correct it in step 2.
+   If `"isValid": false`, provide a clear explanation in {tgt_name} in the `"reason"` field.
 
 2. CORRECT EXISTING FIELDS:
    Audit and correct the following fields if they are present and incorrect, or fill them if missing:
-   - `term`: Fix any spelling mistakes, typos, casing, or possessive forms.
+   - `term`: Fix any spelling mistakes, typos, casing, or possessive forms (including restoring missing umlauts or fixing character corruptions, e.g., correct "Trodeln" to "Trödeln", "Trodelware" to "Trödelware").
    - `article`: German nouns must have 'der', 'die', or 'das' corresponding to their gender. Correct if wrong.
    - `definitions[].meaning`: Ensure accurate dictionary translation. If the input `meaning` contains multiple comma-separated translations representing distinct nuances or concepts (e.g., "zihin, ruh" for "Geist"), split them into separate definition objects in the `"definitions"` array, and generate a distinct example sentence (example_source, example_target), domain, and usage note for each.
    - `definitions[].domain`: Ensure appropriate domains from the database list: GENERAL, MEDICAL, LEGAL, TECHNICAL, ACADEMIC, PHILOSOPHY, BUSINESS, LITERARY, LITERATURE, SCIENCE, POLITICS, RELIGION, MILITARY, SPORTS, MUSIC, ART, ARCHITECTURE, GASTRONOMY, AGRICULTURE, MATHEMATICS, CHEMISTRY, PHYSICS, BIOLOGY, GEOGRAPHY, HISTORY, PSYCHOLOGY, SOCIOLOGY, EDUCATION, LINGUISTICS, COMPUTER_SCIENCE, ECONOMICS, ENGINEERING, ENVIRONMENTAL, MEDIA, FASHION, TRANSPORT, COLLOQUIAL, SLANG, FORMAL, ARCHAIC, ASTRONOMY, MEDICINE, PHARMACY, THEOLOGY, ANATOMY, ZOOLOGY, BOTANY, MINERALOGY, METEOROLOGY, ELECTRONICS, TELECOMMUNICATIONS, AVIATION, MARITIME, AUTOMOTIVE, TEXTILE, PRINTING, PHOTOGRAPHY, CINEMA, THEATER, DANCE, CUISINE, TOURISM, DIPLOMACY, PEDAGOGY, RHETORIC, MYTHOLOGY.
@@ -274,14 +314,14 @@ For each entry in the input array, perform the following steps:
    - `pronunciation`: IPA pronunciation string or null.
    - `syllables`: Hyphenated syllables (e.g. "A·bend·es·sen") or null.
    - `level`: Language level (A1, A2, B1, B2, C1, C2, UNKNOWN).
-   - `etymology`: Short text explaining the origin of the word (in Turkish) or null.
+   - `etymology`: Short text explaining the origin of the word (in {tgt_name}) or null.
    - `declension`: A JSON object of the noun or adjective declension table (cases: Nominative, Accusative, Dative, Genitive for Singular and Plural) or null.
    - `caseMatrix`: A JSON array of case mappings or null. If the verb is reflexive, governs a preposition, or has specific case requirements, add them here. Each object must have:
      - `reflexive`: The reflexive pronoun (e.g., "sich", "myself", or null).
      - `reflexiveCase`: The case of the reflexive pronoun (e.g., "Akk", "Dat", or null).
      - `prep`: Preposition governed by the verb (e.g., "an", "auf", "mit", or null).
      - `case`: Case governed by the preposition/verb (e.g., "Akk", "Dat", or null).
-     - `meaning`: Turkish translation/meaning of this usage.
+     - `meaning`: {tgt_name} translation/meaning of this usage.
    - `semanticRelations`: A JSON object representing multilingual semantic relations or null.
    - `synonyms`: An array of synonyms or null.
    - `antonyms`: An array of antonyms or null.
@@ -289,14 +329,14 @@ For each entry in the input array, perform the following steps:
 OUTPUT REQUIREMENTS:
 - Return ONLY a raw JSON array of objects. Do NOT wrap in ```json or any markdown blocks.
 - The length of the output JSON array must be EXACTLY {len(batch_items)}, matching the input batch in the exact same order.
-- Explanations, reasons, etymology, prepositions, usageNotes/usageNote must be in {tgt_lang} (Turkish).
+- Explanations, reasons, etymology, prepositions, usageNotes/usageNote must be in {tgt_name} ({tgt_lang}).
 
 JSON Schema for the output array:
 [
   {{
     "original_term": "input term",
     "isValid": true | false,
-    "reason": "Türkçe gerekçe veya null",
+    "reason": "{tgt_name} gerekçe veya null",
     "terms": [
       {{
         "term": "word",
@@ -319,9 +359,9 @@ JSON Schema for the output array:
         "pronunciation": "IPA or null",
         "syllables": "A·bend·es·sen or null",
         "level": "A1 | A2 | B1 | B2 | C1 | C2 | UNKNOWN",
-        "etymology": "Türkçe köken açıklaması veya null",
+        "etymology": "{tgt_name} köken açıklaması veya null",
         "declension": {{ ... }} or null,
-        "caseMatrix": [ {{ "reflexive": "sich | myself | null", "reflexiveCase": "Akk | Dat | null", "prep": "prep or null", "case": "case of prep or null", "meaning": "Turkish meaning of this usage" }} ] or null,
+        "caseMatrix": [ {{ "reflexive": "sich | myself | null", "reflexiveCase": "Akk | Dat | null", "prep": "prep or null", "case": "case of prep or null", "meaning": "{tgt_name} meaning of this usage" }} ] or null,
         "semanticRelations": {{ ... }} or null,
         "synonyms": ["syn1", "syn2"] or null,
         "antonyms": ["ant1", "ant2"] or null,
@@ -329,7 +369,7 @@ JSON Schema for the output array:
           {{
             "meaning": "translation meaning",
             "domain": "GENERAL | MEDICAL | LEGAL | etc.",
-            "usageNote": "appropriate usage note in Turkish or null",
+            "usageNote": "appropriate usage note in {tgt_name} or null",
             "example_source": "example sentence in source language",
             "example_target": "translation of example sentence"
           }}
@@ -353,6 +393,22 @@ def extract_pair_from_filename(file_path):
 
 
 def apply_enrichment_result(orig_item, response_item, NEW_FIELDS):
+    if isinstance(response_item, str):
+        try:
+            import json
+            response_item = json.loads(response_item)
+        except Exception:
+            pass
+
+    if isinstance(response_item, list):
+        if len(response_item) > 0:
+            response_item = response_item[0]
+        else:
+            response_item = {"isValid": True, "terms": [orig_item]}
+
+    if not isinstance(response_item, dict):
+        response_item = {"isValid": True, "terms": [orig_item]}
+
     is_valid = response_item.get("isValid", True)
     if not is_valid:
         reason = response_item.get("reason") or "Belirtilmemiş"
@@ -366,6 +422,12 @@ def apply_enrichment_result(orig_item, response_item, NEW_FIELDS):
 
     updated_items = []
     for u_idx, new_data in enumerate(response_terms):
+        if not isinstance(new_data, dict):
+            if isinstance(new_data, str):
+                new_data = {"term": new_data}
+            else:
+                new_data = {}
+
         item_copy = orig_item.copy() if u_idx == 0 else {}
         if u_idx > 0:
             for k in ["source", "createdAt", "editedById", "lang"]:
@@ -388,7 +450,14 @@ def apply_enrichment_result(orig_item, response_item, NEW_FIELDS):
         for field in ["synonyms", "antonyms"]:
             vals = new_data.get(field)
             if isinstance(vals, list):
-                item_copy[field] = ", ".join(vals)
+                str_vals = []
+                for val in vals:
+                    if isinstance(val, dict):
+                        val_str = val.get("synonym") or val.get("term") or val.get("word") or str(val)
+                        str_vals.append(val_str)
+                    else:
+                        str_vals.append(str(val))
+                item_copy[field] = ", ".join(str_vals)
             elif isinstance(vals, str):
                 item_copy[field] = vals
             else:
@@ -403,6 +472,17 @@ def apply_enrichment_result(orig_item, response_item, NEW_FIELDS):
 
 def check_enrich_file_status(file_path):
     try:
+        source_lang, target_lang = extract_pair_from_filename(file_path)
+        file_base = os.path.splitext(os.path.basename(file_path))[0]
+        progress_path = os.path.join("data", "progress", "enricher", f"{file_base}_enrich_progress.json")
+        
+        if os.path.exists(progress_path):
+            with open(progress_path, "rb") as fh:
+                pdata = orjson.loads(fh.read())
+            status = pdata.get("status", {}) or {}
+            if status.get("done") is True or (status.get("state") or "").upper() == "DONE":
+                return "COMPLETE"
+
         with open(file_path, "rb") as f:
             terms = orjson.loads(f.read())
         if not isinstance(terms, list):
@@ -434,6 +514,7 @@ async def main_async():
     parser.add_argument("--provider", help="Filter by a specific provider (openrouter, cerebras, groq, google, github, sambanova, mistral)")
     parser.add_argument("--model", help="Filter by a specific model")
     parser.add_argument("--skip-existing", action="store_true", help="Skip already enriched terms (default: False)")
+    parser.add_argument("--overwrite-progress", action="store_true", help="Reset progress logs and overwrite (default: False)")
     parser.add_argument("--semaphore", type=int, default=8, help="Max concurrent requests (Semaphore)")
     args = parser.parse_args()
 
@@ -496,13 +577,23 @@ async def main_async():
             json_files.append(selected)
             args.file = selected
 
-    # 2. Skip Existing
+    # 2. Skip Existing & Overwrite Progress
     if "--skip-existing" not in sys.argv:
         args.skip_existing = select_boolean_interactive(
             "Should already enriched terms be skipped? / Daha önce zenginleştirilmiş terimler atlansın mı (Skip already enriched)?",
             default=True
         )
     args.maintenance = not args.skip_existing
+
+    args.overwrite_progress = getattr(args, "overwrite_progress", False)
+    if "--file" not in sys.argv and not args.all:
+        if not args.skip_existing:
+            reset_progress = select_boolean_interactive(
+                "Should progress logs be reset/overwritten? / İlerleme günlükleri sıfırlansın/üzerine yazılsın mı?",
+                default=False
+            )
+            if reset_progress:
+                args.overwrite_progress = True
 
     # 3. Limit
     if "--limit" not in sys.argv:
@@ -602,7 +693,25 @@ async def main_async():
             except ImportError:
                 pass
 
-    chain = FallbackChain(config, provider_filter=provider_filter, model_filter=model_filter)
+    active_logger = None
+
+    def fallback_event_logger(level, event, **data):
+        nonlocal active_logger
+        if not active_logger:
+            return
+        if level == "ERROR":
+            active_logger.error(event, **data)
+        elif level == "WARN":
+            active_logger.warn(event, **data)
+        else:
+            active_logger.info(event, **data)
+
+    chain = FallbackChain(
+        config,
+        provider_filter=provider_filter,
+        model_filter=model_filter,
+        event_callback=fallback_event_logger,
+    )
 
     if chain.get_total_model_count() == 0:
         print("\033[1;31m[Enricher] ERROR: No available provider/model found! / HATA: Hiç kullanılabilir provider/model bulunamadı!\033[0m")
@@ -626,6 +735,8 @@ async def main_async():
 
     for file_path in json_files:
         file_name = os.path.basename(file_path)
+        active_logger = RunLogger(task="enricher", source=file_name)
+        active_logger.info("enrichment_started", file_path=file_path)
         print(f"\n\033[1;33m{'='*60}\033[0m")
         print(f"\033[1;33m  Processing / İşleniyor: {file_name}\033[0m")
         print(f"\033[1;33m{'='*60}\033[0m")
@@ -636,17 +747,25 @@ async def main_async():
             if not isinstance(terms, list):
                 print(f"  Skipping {file_name} (not a list) / Atlanıyor (liste değil)")
                 continue
-            
-            terms_before_len = len(terms)
-            terms = split_coordinate_terms(terms)
-            if len(terms) != terms_before_len:
-                print(f"  Split coordinate terms: {terms_before_len} -> {len(terms)} terms. / Koordinat terimler ayrıldı: {terms_before_len} -> {len(terms)} terim.")
-                save_dict(file_path, terms)
         except Exception as e:
             print(f"  Error reading {file_name}: {e}")
             continue
 
         source_lang, target_lang = extract_pair_from_filename(file_path)
+
+        # Load/initialize progress
+        file_base = os.path.splitext(file_name)[0]
+        progress_json = os.path.join("data", "progress", "enricher", f"{file_base}_enrich_progress.json")
+        progress_state = load_enrich_progress(progress_json, file_path, source_lang, target_lang)
+        
+        if getattr(args, "overwrite_progress", False):
+            progress_state["processed_keys"] = []
+            progress_state["failed_keys"] = []
+            progress_state["stats"] = _default_enrich_progress(file_path, source_lang, target_lang)["stats"]
+            save_enrich_progress(progress_json, progress_state)
+            print(f"  [Progress] Progress logs reset (Overwrite) / İlerleme günlüğü sıfırlandı.")
+
+        progress_state["total_terms"] = len(terms)
         languages_cfg = config.get("languages", {})
         src_name = languages_cfg.get(source_lang, source_lang)
         tgt_name = languages_cfg.get(target_lang, target_lang)
@@ -668,8 +787,19 @@ async def main_async():
             needs_processing = True
             if not term:
                 needs_processing = False
-            elif not args.maintenance and term_obj.get("partOfSpeech"):
-                needs_processing = False
+            else:
+                term_key = get_enrich_cache_key_sha256(source_lang, target_lang, term, term_obj.get("definitions", []))
+                if not args.maintenance and term_obj.get("partOfSpeech"):
+                    needs_processing = False
+                    if term_key not in progress_state["processed_keys"]:
+                        progress_state["processed_keys"].append(term_key)
+                        progress_state["stats"]["skipped_existing"] = progress_state["stats"].get("skipped_existing", 0) + 1
+                elif term_key in progress_state["processed_keys"]:
+                    needs_processing = False
+                    progress_state["stats"]["skipped_existing"] = progress_state["stats"].get("skipped_existing", 0) + 1
+                elif term_key in progress_state["failed_keys"]:
+                    needs_processing = False
+                    progress_state["stats"]["failed"] = progress_state["stats"].get("failed", 0) + 1
             
             if needs_processing:
                 term_infos.append((idx, term, term_obj))
@@ -756,7 +886,7 @@ async def main_async():
                     return left_res + right_res
                 else:
                     print(f"\033[1;31m  [Split-FAIL] Term '{batch_items[0]['term']}' could not be enriched. / Terim '{batch_items[0]['term']}' zenginleştirilemedi.\033[0m")
-                    return [{"isValid": True, "terms": [batch_items[0]]}]
+                    return [{"isValid": True, "terms": [batch_items[0]], "enrich_failed": True}]
 
         async def run_batch(b_idx, batch_items):
             res = await enrich_batch_with_split(batch_items)
@@ -768,8 +898,17 @@ async def main_async():
         
         for idx, response_item in cache_hits.items():
             orig_item = terms_map[idx]
+            term_key = get_enrich_cache_key_sha256(source_lang, target_lang, orig_item.get("term", ""), orig_item.get("definitions", []))
+            
             updated = apply_enrichment_result(orig_item, response_item, NEW_FIELDS)
             terms_map[idx] = updated
+            
+            if term_key not in progress_state["processed_keys"]:
+                progress_state["processed_keys"].append(term_key)
+            if not updated:
+                progress_state["stats"]["deleted_invalid"] = progress_state["stats"].get("deleted_invalid", 0) + 1
+            else:
+                progress_state["stats"]["enriched"] = progress_state["stats"].get("enriched", 0) + 1
 
         def flatten_terms(terms_list):
             flat = []
@@ -787,6 +926,9 @@ async def main_async():
             completed_batches = 0
             total_batches = len(batches)
 
+            from tqdm import tqdm
+            pbar = tqdm(total=total_batches, desc=f"Enriching / Zenginleştiriliyor: {source_lang} -> {target_lang}")
+
             tasks = [run_batch(b_idx, b) for b_idx, b in enumerate(batches)]
             
             for future in asyncio.as_completed(tasks):
@@ -796,10 +938,29 @@ async def main_async():
                 async with save_lock:
                     for idx, response_item in zip(batch_indices, b_res):
                         orig_item = terms_map[idx]
+                        term_key = get_enrich_cache_key_sha256(source_lang, target_lang, orig_item.get("term", ""), orig_item.get("definitions", []))
+                        
+                        is_enrich_failed = False
+                        if isinstance(response_item, dict) and response_item.get("enrich_failed"):
+                            is_enrich_failed = True
+                        
                         updated = apply_enrichment_result(orig_item, response_item, NEW_FIELDS)
                         terms_map[idx] = updated
                         
+                        if is_enrich_failed:
+                            if term_key not in progress_state["failed_keys"]:
+                                progress_state["failed_keys"].append(term_key)
+                            progress_state["stats"]["failed"] = progress_state["stats"].get("failed", 0) + 1
+                        else:
+                            if term_key not in progress_state["processed_keys"]:
+                                progress_state["processed_keys"].append(term_key)
+                            if not updated:
+                                progress_state["stats"]["deleted_invalid"] = progress_state["stats"].get("deleted_invalid", 0) + 1
+                            else:
+                                progress_state["stats"]["enriched"] = progress_state["stats"].get("enriched", 0) + 1
+                        
                     completed_batches += 1
+                    pbar.update(1)
                     current_time = time.time()
                     is_last = (completed_batches >= total_batches)
                     
@@ -807,18 +968,27 @@ async def main_async():
                         flat_terms = flatten_terms(terms_map)
                         run_parent_terms_prepass(flat_terms, source_lang)
                         save_dict(file_path, flat_terms)
+                        save_enrich_progress(progress_json, progress_state)
                         last_save_time = current_time
+            pbar.close()
+            save_enrich_progress(progress_json, progress_state)
         else:
             if cache_hits:
                 flat_terms = flatten_terms(terms_map)
                 run_parent_terms_prepass(flat_terms, source_lang)
                 save_dict(file_path, flat_terms)
+                save_enrich_progress(progress_json, progress_state)
+            else:
+                save_enrich_progress(progress_json, progress_state)
 
         terms = flatten_terms(terms_map)
         print(f"\n  Finished enriching / Zenginleştirme tamamlandı: {file_name}. {len(terms)} terms in dictionary.")
+        active_logger.info("enrichment_finished", file_name=file_name, total_terms=len(terms))
+        active_logger.close()
+        active_logger = None
 
     if redis_client:
-        await redis_client.close()
+        await redis_client.aclose()
 
     chain.print_stats()
     print("\n\033[1;32mEnrichment finished / Zenginleştirme tamamlandı.\033[0m")
