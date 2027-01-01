@@ -471,7 +471,7 @@ class TestSweepAndGuards(unittest.TestCase):
             def fake_discover(_conn, lang_pair_filter=None):
                 return [(s, t, 3) for s, t in pair_defs]
 
-            def fake_fetch_chunk(_conn, src_lang, tgt_lang, last_id="", chunk_size=50, recheck=False):
+            def fake_fetch_chunk(_conn, src_lang, tgt_lang, last_id="", chunk_size=50, recheck=False, priority_tier="all"):
                 items = [r for r in synthetic_db[(src_lang, tgt_lang)] if r["termId"] > (last_id or "")]
                 return [dict(x) for x in items[:chunk_size]]
 
@@ -516,6 +516,9 @@ class TestSweepAndGuards(unittest.TestCase):
                 state_file=state_file,
                 jsonl_log=jsonl_file,
                 report_file=None,
+                priority_tier="all",
+                max_examples_domain=5,
+                max_examples_general=8,
             )
 
             with (

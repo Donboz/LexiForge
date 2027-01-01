@@ -928,29 +928,78 @@ def _validate_case_matrix(val: Any) -> List[dict] | None:
     return out or None
 
 
-def _validate_semantic_relations(val: Any) -> Dict[str, Any] | None:
+def _validate_semantic_relations(val: Any, src_lang: str = "DE") -> Dict[str, Any] | None:
     if not isinstance(val, dict) or not val:
         return None
+    relation_keys = {"synonyms", "antonyms", "hypernyms", "hyponyms", "related"}
     out: Dict[str, Any] = {}
+    flat_bucket: Dict[str, List[str]] = {}
+    norm_src = str(src_lang or "DE").strip().upper()
+    if norm_src not in VALID_LANGS:
+        norm_src = "DE"
+
     for k, v in val.items():
-        lk = str(k or "").strip().upper()
+        raw_k = str(k or "").strip()
+        lk = raw_k.upper()
+        lkey = raw_k.lower()
+        # Flat format: {"synonyms": [...], "antonyms": [...], "hypernyms": [...], "hyponyms": [...]}
+        if lkey in relation_keys and isinstance(v, list):
+            items = [s for item in v if isinstance(item, str) and (s := item.strip())]
+            if items:
+                flat_bucket[lkey] = list(dict.fromkeys(items))[:24]
+            continue
         if lk not in VALID_LANGS:
             continue
         if isinstance(v, list):
             cleaned_list = [s for item in v if isinstance(item, str) and (s := item.strip())]
             if cleaned_list:
-                out[lk] = cleaned_list
+                out[lk] = list(dict.fromkeys(cleaned_list))[:24]
         elif isinstance(v, dict):
             nested: Dict[str, List[str]] = {}
             for rk, rv in v.items():
-                rkey = str(rk or "").strip()
+                rkey = str(rk or "").strip().lower()
                 if not rkey or not isinstance(rv, list):
                     continue
                 items = [s for item in rv if isinstance(item, str) and (s := item.strip())]
                 if items:
-                    nested[rkey] = items
+                    nested[rkey] = list(dict.fromkeys(items))[:24]
             if nested:
                 out[lk] = nested
+
+    if flat_bucket:
+        existing_src = out.get(norm_src)
+        if isinstance(existing_src, dict):
+            for rk, items in flat_bucket.items():
+                merged = list(dict.fromkeys([*(existing_src.get(rk) or []), *items]))[:24]
+                existing_src[rk] = merged
+        else:
+            out[norm_src] = flat_bucket
+
+    return out or None
+
+
+def _validate_historical_forms(val: Any) -> List[Dict[str, str]] | None:
+    if not isinstance(val, list) or not val:
+        return None
+    out: List[Dict[str, str]] = []
+    for item in val:
+        if not isinstance(item, dict):
+            continue
+        period = _clean_opt_str(item.get("period"), 100)
+        form = _clean_opt_str(item.get("form"), 120)
+        meaning = _clean_opt_str(item.get("meaning"), 400)
+        if not (period and form and meaning):
+            continue
+        entry: Dict[str, str] = {"period": period, "form": form, "meaning": meaning}
+        note = _clean_opt_str(item.get("note"), 500)
+        source = _clean_opt_str(item.get("source"), 300)
+        if note:
+            entry["note"] = note
+        if source:
+            entry["source"] = source
+        out.append(entry)
+        if len(out) >= 15:
+            break
     return out or None
 
 
@@ -1058,10 +1107,8 @@ def sanitize_grammar_fields(term_obj: dict, src_lang: str = "DE") -> dict:
     term_obj["conjugation"] = conj if isinstance(conj, dict) and conj else None
 
     term_obj["caseMatrix"] = _validate_case_matrix(term_obj.get("caseMatrix"))
-    term_obj["semanticRelations"] = _validate_semantic_relations(term_obj.get("semanticRelations"))
-
-    hf = term_obj.get("historicalForms")
-    term_obj["historicalForms"] = hf if isinstance(hf, list) and hf else None
+    term_obj["semanticRelations"] = _validate_semantic_relations(term_obj.get("semanticRelations"), src_lang=lang)
+    term_obj["historicalForms"] = _validate_historical_forms(term_obj.get("historicalForms"))
 
     es = term_obj.get("etymologySources")
     term_obj["etymologySources"] = es if isinstance(es, list) and es else None

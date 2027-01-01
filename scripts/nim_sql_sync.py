@@ -700,7 +700,8 @@ Return ONLY a JSON array matching each input `termId`:
     "etymology": "<concise etymology or null>",
     "synonyms": "<comma-separated synonyms or null>",
     "antonyms": "<comma-separated antonyms or null>",
-    "semanticRelations": {"<LANG>": {"synonyms": [], "antonyms": []}}|null,
+    "semanticRelations": {"<LANG>": {"synonyms": [], "antonyms": [], "hypernyms": [], "hyponyms": []}}|null,
+    "historicalForms": [{"period": "<era>", "form": "<historical form>", "meaning": "<gloss>"}]|null,
     "level": "A1"|"A2"|"B1"|"B2"|"C1"|"C2"|"UNKNOWN",
     "script": "LATIN"|"CYRILLIC"|"LATIN_CYRILLIC",
     "transliteration": "<Latin romanization for RU/SR/MK or null>",
@@ -1055,6 +1056,7 @@ def apply_fix_row_tx(
             antonyms = _format_csv_list(fix.get("antonyms"), 600)
             case_matrix_param = _to_json_param(san.get("caseMatrix")) if (pos is None or pos in {"VERB", "PREPOSITION", "ADJECTIVE", "NOUN"}) else None
             semantic_rel_param = _to_json_param(san.get("semanticRelations"))
+            historical_forms_param = _to_json_param(san.get("historicalForms"))
             grammar_prof_param = _to_json_param(san.get("grammarProfile"))
 
             edit_note = f"lexiforge-nim: {str(fix.get('reason') or 'verified')[:180]}"
@@ -1153,6 +1155,7 @@ def apply_fix_row_tx(
                 'antonyms = COALESCE(%s, antonyms)',
                 '"caseMatrix" = COALESCE(%s::jsonb, "caseMatrix")',
                 '"semanticRelations" = COALESCE(%s::jsonb, "semanticRelations")',
+                '"historicalForms" = COALESCE(%s::jsonb, "historicalForms")',
                 'level = %s::"LanguageLevel"',
                 'script = %s',
                 'transliteration = %s',
@@ -1172,7 +1175,7 @@ def apply_fix_row_tx(
                 *pos_params,
                 san.get("pronunciation"), san.get("syllables"),
                 etymology, synonyms, antonyms,
-                case_matrix_param, semantic_rel_param,
+                case_matrix_param, semantic_rel_param, historical_forms_param,
                 san["level"], san.get("script"), san.get("transliteration"),
                 san.get("lemma"), san.get("vowelHarmony"), grammar_prof_param,
                 san["primaryDomain"], san["secondaryDomains"], san["contextTags"],
@@ -1189,6 +1192,24 @@ def apply_fix_row_tx(
                     'UPDATE "Example" SET "sourceLang" = %s WHERE "termId" = %s AND ("sourceLang" IS NULL OR "sourceLang" <> %s)',
                     (lang, target_id, lang),
                 )
+
+            # Ensure newly inserted examples always link to a Definition.id (even on KEEP verdicts)
+            if not def_id_by_domain:
+                cur.execute(
+                    """
+                    SELECT id, domain::text AS domain
+                    FROM "Definition"
+                    WHERE "termId" = %s
+                    ORDER BY "isApproved" DESC, "qualityScore" DESC, "createdAt" ASC
+                    """,
+                    (target_id,),
+                )
+                for ex_def in cur.fetchall():
+                    d_id = ex_def["id"] if isinstance(ex_def, dict) else ex_def[0]
+                    d_dom = ex_def["domain"] if isinstance(ex_def, dict) else ex_def[1]
+                    if d_id:
+                        kept_def_ids.append(d_id)
+                        def_id_by_domain.setdefault(d_dom, d_id)
 
             first_def_id = kept_def_ids[0] if kept_def_ids else None
             for ex in (fix.get("examples") or [])[:4]:
@@ -1306,6 +1327,42 @@ def upsert_external_term_tx(
             if row:
                 term_id = row["id"]
                 mode_tag = "updated_existing"
+                # Backfill missing grammar/etymology/domain/historicalForms on existing Term via COALESCE
+                ext_slug = build_unique_slug_tx(cur, lang, cleaned_text, exclude_id=term_id)
+                cur.execute(
+                    """
+                    UPDATE "Term"
+                    SET slug = COALESCE(slug, %s),
+                        "partOfSpeech" = COALESCE("partOfSpeech", %s::"PartOfSpeech"),
+                        pronunciation = COALESCE(pronunciation, %s),
+                        syllables = COALESCE(syllables, %s),
+                        etymology = COALESCE(etymology, %s),
+                        synonyms = COALESCE(synonyms, %s),
+                        antonyms = COALESCE(antonyms, %s),
+                        "caseMatrix" = COALESCE("caseMatrix", %s::jsonb),
+                        "semanticRelations" = COALESCE("semanticRelations", %s::jsonb),
+                        "historicalForms" = COALESCE("historicalForms", %s::jsonb),
+                        "grammarProfile" = COALESCE("grammarProfile", %s::jsonb),
+                        "vowelHarmony" = COALESCE("vowelHarmony", %s),
+                        transliteration = COALESCE(transliteration, %s),
+                        lemma = COALESCE(lemma, %s),
+                        level = CASE WHEN level = 'UNKNOWN'::"LanguageLevel" THEN %s::"LanguageLevel" ELSE level END,
+                        "primaryDomain" = CASE WHEN "primaryDomain" = 'GENERAL'::"Domain" THEN %s::"Domain" ELSE "primaryDomain" END,
+                        "enrichedAt" = NOW(),
+                        "updatedAt" = NOW()
+                    WHERE id = %s
+                    """,
+                    (
+                        ext_slug, pos, san.get("pronunciation"), san.get("syllables"),
+                        etymology, synonyms, antonyms,
+                        _to_json_param(san.get("caseMatrix")) if (pos is None or pos in {"VERB", "PREPOSITION", "ADJECTIVE", "NOUN"}) else None,
+                        _to_json_param(san.get("semanticRelations")),
+                        _to_json_param(san.get("historicalForms")),
+                        _to_json_param(san.get("grammarProfile")),
+                        san.get("vowelHarmony"), san.get("transliteration"), san.get("lemma"),
+                        san["level"], san["primaryDomain"], term_id,
+                    ),
+                )
             else:
                 term_id = str(uuid.uuid4())
                 new_slug = build_unique_slug_tx(cur, lang, cleaned_text)
@@ -1318,7 +1375,7 @@ def upsert_external_term_tx(
                         "pastTense", "pastParticiple", "presentParticiple", auxiliary, conjugation,
                         "isRegular", "isSeparable", "isReflexive", "verbPrefix",
                         pronunciation, syllables, declension, "caseMatrix", etymology,
-                        synonyms, antonyms, "semanticRelations",
+                        synonyms, antonyms, "semanticRelations", "historicalForms",
                         level, script, transliteration, lemma, animacy, aspect, "aspectPair",
                         "declensionClass", "conjugationClass", "definiteForm", "vowelHarmony",
                         "grammarProfile", "primaryDomain", "secondaryDomains", "contextTags",
@@ -1330,7 +1387,7 @@ def upsert_external_term_tx(
                         %s, %s, %s, %s, %s::jsonb,
                         %s, %s, %s, %s,
                         %s, %s, %s::jsonb, %s::jsonb, %s,
-                        %s, %s, %s::jsonb,
+                        %s, %s, %s::jsonb, %s::jsonb,
                         %s::"LanguageLevel", %s, %s, %s, %s::"Animacy", %s::"VerbAspect", %s,
                         %s, %s, %s, %s, %s::jsonb, %s::"Domain", %s::"Domain"[], %s::text[],
                         85, NOW(), %s, %s, NOW(), NOW()
@@ -1358,6 +1415,7 @@ def upsert_external_term_tx(
                         _to_json_param(san.get("caseMatrix")) if (pos is None or pos in {"VERB", "PREPOSITION", "ADJECTIVE", "NOUN"}) else None,
                         etymology, synonyms, antonyms,
                         _to_json_param(san.get("semanticRelations")),
+                        _to_json_param(san.get("historicalForms")),
                         san["level"], san.get("script"), san.get("transliteration"), san.get("lemma"),
                         san.get("animacy") if noun_ok else None,
                         san.get("aspect") if verb_ok else None,
@@ -1372,6 +1430,8 @@ def upsert_external_term_tx(
                     ),
                 )
 
+            ext_def_by_domain: dict[str, str] = {}
+            ext_first_def_id: str | None = None
             for d in san.get("definitions") or orig.get("definitions") or []:
                 meaning = re.sub(r"\s+", " ", str(d.get("meaning") or "")).strip()
                 if is_junk_meaning(meaning, cleaned_text):
@@ -1389,10 +1449,12 @@ def upsert_external_term_tx(
                 d_context = _clean_opt_text(d.get("context"), 400)
                 d_usage = _clean_opt_text(d.get("usageNote"), 500) or meta_note
                 cur.execute(
-                    'SELECT 1 FROM "Definition" WHERE "termId" = %s AND language = %s AND lower(trim(meaning)) = lower(trim(%s)) LIMIT 1',
+                    'SELECT id FROM "Definition" WHERE "termId" = %s AND language = %s AND lower(trim(meaning)) = lower(trim(%s)) LIMIT 1',
                     (term_id, d_lang, meaning),
                 )
-                if not cur.fetchone():
+                existing_def = cur.fetchone()
+                if not existing_def:
+                    new_def_id = str(uuid.uuid4())
                     cur.execute(
                         """
                         INSERT INTO "Definition" (
@@ -1403,10 +1465,48 @@ def upsert_external_term_tx(
                         VALUES (%s, %s, %s, %s, %s, %s::"Domain", %s::"Domain"[], %s::"Register", %s::text[], 80, %s, %s, true, 'LexiForge-NIM', %s, NOW(), NOW())
                         """,
                         (
-                            str(uuid.uuid4()), term_id, meaning, d_context, d_usage, dom, d_sec_doms,
+                            new_def_id, term_id, meaning, d_context, d_usage, dom, d_sec_doms,
                             reg, san["contextTags"], author_id, d_lang, edit_note,
                         ),
                     )
+                    ext_def_by_domain.setdefault(dom, new_def_id)
+                    if not ext_first_def_id:
+                        ext_first_def_id = new_def_id
+                else:
+                    found_id = existing_def["id"] if isinstance(existing_def, dict) else existing_def[0]
+                    ext_def_by_domain.setdefault(dom, found_id)
+                    if not ext_first_def_id:
+                        ext_first_def_id = found_id
+
+            for ex in (fix.get("examples") or orig.get("examples") or [])[:4]:
+                if not isinstance(ex, dict):
+                    continue
+                sent = re.sub(r"\s+", " ", str(ex.get("sentence") or "")).strip()
+                tr = re.sub(r"\s+", " ", str(ex.get("translation") or "")).strip()
+                if not sent or not tr or sent.lower() == tr.lower():
+                    continue
+                cur.execute(
+                    'SELECT 1 FROM "Example" WHERE "termId" = %s AND lower(trim(sentence)) = lower(trim(%s)) LIMIT 1',
+                    (term_id, sent),
+                )
+                if cur.fetchone():
+                    continue
+                tlang = str(ex.get("translationLang") or ("TR" if lang != "TR" else "EN")).upper()
+                if tlang not in VALID_LANGS:
+                    tlang = "TR"
+                ex_dom = normalize_domain(ex.get("domain"), san["primaryDomain"])
+                ex_lvl = str(ex.get("level") or san["level"]).strip().upper()
+                if ex_lvl not in VALID_LEVEL:
+                    ex_lvl = san["level"]
+                linked_def_id = ext_def_by_domain.get(ex_dom) or ext_first_def_id
+                cur.execute(
+                    """
+                    INSERT INTO "Example" (id, "termId", "definitionId", sentence, translation, "translationLang",
+                        domain, level, "sourceLang", "isAiGenerated", source, "createdAt")
+                    VALUES (%s, %s, %s, %s, %s, %s, %s::"Domain", %s::"LanguageLevel", %s, true, 'lexiforge-nim', NOW())
+                    """,
+                    (str(uuid.uuid4()), term_id, linked_def_id, sent, tr, tlang, ex_dom, ex_lvl, lang),
+                )
 
         if dry_run:
             conn.rollback()

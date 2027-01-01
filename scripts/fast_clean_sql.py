@@ -1538,6 +1538,56 @@ def _phase_1e_term_repair_and_cleanup(
     )
 
 
+def _phase_1d_attach_orphan_examples(
+    cur: psycopg2.extensions.cursor,
+    conn: psycopg2.extensions.connection,
+    *,
+    batch_size: int,
+    dry_run: bool,
+    stats: dict[str, int],
+) -> None:
+    """
+    Attach any Example rows with definitionId IS NULL to the best matching Definition
+    on the same Term (domain + language match first, then highest qualityScore).
+    Ensures zero examples disappear now that word.ejs renders examples exclusively inline
+    inside Definitions.
+    """
+    attached = _run_batched_update(
+        cur,
+        conn,
+        """
+        WITH orphan_batch AS (
+            SELECT e.id AS example_id,
+                   (
+                       SELECT d.id
+                       FROM "Definition" d
+                       WHERE d."termId" = e."termId"
+                       ORDER BY
+                           (d.domain = e.domain) DESC,
+                           (d.language = COALESCE(e."translationLang", 'TR')) DESC,
+                           d."isApproved" DESC,
+                           d."qualityScore" DESC,
+                           d."createdAt" ASC
+                       LIMIT 1
+                   ) AS target_def_id
+            FROM "Example" e
+            WHERE e."definitionId" IS NULL
+              AND EXISTS (SELECT 1 FROM "Definition" d WHERE d."termId" = e."termId")
+            LIMIT %s
+        )
+        UPDATE "Example" e
+        SET "definitionId" = ob.target_def_id
+        FROM orphan_batch ob
+        WHERE e.id = ob.example_id
+          AND ob.target_def_id IS NOT NULL
+        """,
+        (batch_size,),
+        dry_run,
+    )
+    stats["attached_orphan_examples"] = attached
+    print(f"[Fast Clean] Phase 1d-link done: attached_orphan_examples={attached}", flush=True)
+
+
 def run_fast_clean(
     conn: psycopg2.extensions.connection,
     *,
@@ -1581,6 +1631,9 @@ def run_fast_clean(
                 stats=stats,
             )
             _phase_1d_definition_cleanup(
+                cur, conn, batch_size=batch_size, dry_run=dry_run, stats=stats
+            )
+            _phase_1d_attach_orphan_examples(
                 cur, conn, batch_size=batch_size, dry_run=dry_run, stats=stats
             )
             _phase_1e_term_repair_and_cleanup(
