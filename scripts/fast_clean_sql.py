@@ -299,7 +299,11 @@ def build_unique_slug_tx(
             """,
             (lang, base, like_prefix),
         )
-    existing = {row[0] for row in cur.fetchall() if row[0]}
+    existing: set[str] = set()
+    for row in cur.fetchall():
+        val = row["slug"] if isinstance(row, dict) else row[0]
+        if val:
+            existing.add(val)
     if base not in existing:
         return base
     suffix = 2
