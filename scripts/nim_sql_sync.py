@@ -38,9 +38,11 @@ from psycopg2 import errors as pg_errors
 from psycopg2.extras import Json, RealDictCursor
 import requests
 
-LEXIFORGE_ROOT = Path(__file__).resolve().parent.parent
-if str(LEXIFORGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(LEXIFORGE_ROOT))
+SCRIPTS_DIR = Path(__file__).resolve().parent
+LEXIFORGE_ROOT = SCRIPTS_DIR.parent
+for _p in (str(SCRIPTS_DIR), str(LEXIFORGE_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from handlers.lexical_filter import (
     LANG_DISPLAY_TO_CODE,
@@ -51,12 +53,23 @@ from handlers.lexical_filter import (
     VALID_LEVEL,
     VALID_POS,
     VALID_REGISTER,
+    classify_affix,
     classify_headword,
+    compute_tr_vowel_harmony,
     detect_language_anomaly,
+    extract_headword_metadata,
     is_junk_meaning,
     is_protected_headword,
+    normalize_conjugation_class,
     normalize_domain,
     sanitize_grammar_fields,
+    slugify_term,
+    transliterate_cyrillic,
+)
+from fast_clean_sql import (
+    build_unique_slug_tx,
+    merge_term_into_tx,
+    run_fast_clean,
 )
 
 NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
@@ -646,7 +659,11 @@ def parse_glossa_pdf_entries(
 SYSTEM_PROMPT = """You are LexiForge-SQL, an expert 12-language lexicographer (DE, TR, EN, FR, ES, IT, PT, RO, LA, RU, SR, MK).
 Your job is to verify EVERY dictionary entry across BOTH:
 1. **Language accuracy (`langValid`, `lang`, `definitions[].language`)**: Verify the headword truly belongs to `lang` (script, orthography, characters like Cyrillic for RU/MK/SR, ğ/ş/ı for TR, ß/ä/ö/ü for DE) and each definition is in its declared `language` (not untranslated or swapped!).
-2. **12-Language Grammatical & Domain Accuracy (`grammarValid`)**: Verify `partOfSpeech`, `gender`, `article`, `plural`, inflections, and 12-language fields (`script`, `transliteration` for RU/SR/MK, `lemma`, `animacy` for RU/SR nouns, `aspect` & `aspectPair` for RU/SR/MK verbs, `declensionClass`, `conjugationClass`, `definiteForm` for RO/MK, `vowelHarmony` for TR, `auxiliary`, `level`, `primaryDomain`, `secondaryDomains`, `contextTags`).
+2. **12-Language POS-Conditional Grammatical & Domain Accuracy (`grammarValid`)**:
+   - `NOUN`: `article`, `gender`, `plural`, `genitive`, `declension` (full case table JSON if inflected), `declensionClass` (LA I-V / RU I-III / RO / SR / DE), `animacy` (RU/SR), `definiteForm` (RO/MK). NEVER populate verb fields on nouns.
+   - `VERB`: `pastTense`, `pastParticiple`, `presentParticiple`, `auxiliary`, `isRegular`, `isSeparable`, `isReflexive`, `verbPrefix`, `conjugation` (mood/tense/person JSON), `caseMatrix` (`[{"prep":"...","case":"...","meaning":"..."}]`), `conjugationClass` (canonical: FR_ER/FR_IR/FR_RE, ES_AR/ES_ER/ES_IR, IT_ARE/IT_ERE/IT_IRE, PT_AR/PT_ER/PT_IR, LA_I..IV, RU_I/RU_II, TR_REGULAR, etc.), `aspect`/`aspectPair` (RU/SR/MK). NEVER populate `plural`/`article`/`gender` on verbs.
+   - `ADJECTIVE` / `ADVERB`: `comparative`, `superlative` (and `declension` JSON for inflected adjectives).
+   - `ALL`: `pronunciation` (IPA), `syllables`, `synonyms` (comma-separated string), `antonyms` (comma-separated string), `etymology`, `semanticRelations` (JSON keyed by lang), `level`, `script`, `transliteration` (RU/SR/MK), `lemma`, `vowelHarmony` (TR), `primaryDomain`, `secondaryDomains`, `contextTags`, plus `definitions[].context`, `definitions[].usageNote`, `definitions[].secondaryDomains`, and domain-matched `examples` (`domain`, `level`, `translationLang`). Respect `exampleCounts` so you only add examples for underrepresented domains.
 
 Return ONLY a JSON array matching each input `termId`:
 [
@@ -664,6 +681,26 @@ Return ONLY a JSON array matching each input `termId`:
     "gender": "MASCULINE"|"FEMININE"|"NEUTER"|"COMMON"|"AMBIGENERIC"|null,
     "article": "der"|"die"|"das"|"le"|"la"|"l'"|"les"|"el"|"los"|"las"|"il"|"lo"|"o"|"a"|"un"|null,
     "plural": "<plural form or null>",
+    "genitive": "<genitive form or null>",
+    "comparative": "<comparative form or null>",
+    "superlative": "<superlative form or null>",
+    "pastTense": "<past tense or null>",
+    "pastParticiple": "<past participle or null>",
+    "presentParticiple": "<present participle or null>",
+    "auxiliary": "haben"|"sein"|"avoir"|"être"|"avere"|"essere"|"haber"|"ter"|"haver"|"avea"|"fi"|null,
+    "isRegular": true|false|null,
+    "isSeparable": true|false|null,
+    "isReflexive": true|false|null,
+    "verbPrefix": "<separable prefix or null>",
+    "conjugation": {"present": {}, "past": {}}|null,
+    "declension": {"singular": {}, "plural": {}}|null,
+    "caseMatrix": [{"prep": "<prep>", "case": "<case>", "meaning": "<gloss>"}]|null,
+    "pronunciation": "<IPA or null>",
+    "syllables": "<dot-separated syllables or null>",
+    "etymology": "<concise etymology or null>",
+    "synonyms": "<comma-separated synonyms or null>",
+    "antonyms": "<comma-separated antonyms or null>",
+    "semanticRelations": {"<LANG>": {"synonyms": [], "antonyms": []}}|null,
     "level": "A1"|"A2"|"B1"|"B2"|"C1"|"C2"|"UNKNOWN",
     "script": "LATIN"|"CYRILLIC"|"LATIN_CYRILLIC",
     "transliteration": "<Latin romanization for RU/SR/MK or null>",
@@ -672,15 +709,14 @@ Return ONLY a JSON array matching each input `termId`:
     "aspect": "IMPERFECTIVE"|"PERFECTIVE"|"BIASPECTUAL"|null,
     "aspectPair": "<partner aspect verb for RU/SR/MK or null>",
     "declensionClass": "<LA I-V / RU I-III / RO / SR / DE class or null>",
-    "conjugationClass": "<verb conjugation class or null>",
+    "conjugationClass": "<canonical verb conjugation class or null>",
     "definiteForm": "<RO/MK definite form or null>",
     "vowelHarmony": "<TR harmony note or null>",
-    "auxiliary": "haben"|"sein"|"avoir"|"être"|"avere"|"essere"|null,
     "primaryDomain": "<Prisma Domain enum>",
     "secondaryDomains": ["<optional 0-2 Prisma Domain enums>"],
     "contextTags": ["<2-4 lowercase context tags>"],
     "definitions": [
-      {"id": "<exact id or null>", "meaning": "<clean accurate translation>", "language": "<2-letter>", "domain": "<Prisma Domain enum>", "register": "NEUTRAL"|"FORMAL"|"INFORMAL"|"COLLOQUIAL"|"SLANG"|"ARCHAIC"|"LITERARY"|"TECHNICAL"}
+      {"id": "<exact id or null>", "meaning": "<clean accurate translation>", "context": "<brief sense/disambiguation context or null>", "usageNote": "<when/how to use or null>", "language": "<2-letter>", "domain": "<Prisma Domain enum>", "secondaryDomains": ["<optional>"], "register": "NEUTRAL"|"FORMAL"|"INFORMAL"|"COLLOQUIAL"|"SLANG"|"ARCHAIC"|"LITERARY"|"TECHNICAL"|"VULGAR"}
     ],
     "examples": [
       {"sentence": "<natural sentence in source lang>", "translation": "<translation>", "translationLang": "<2-letter>", "domain": "<Domain enum>", "level": "A1".."C2"}
@@ -688,11 +724,13 @@ Return ONLY a JSON array matching each input `termId`:
   }
 ]
 Rules:
-- Mark `verdict="CORRECT"` and `action="KEEP"` if headword, language, POS/gender/article, and definitions are accurate (you may still fill missing `level`, `primaryDomain`, `lemma`, `script`).
+- Mark `verdict="CORRECT"` and `action="KEEP"` if headword, language, POS/gender/article, and definitions are accurate (you may still fill missing `level`, `primaryDomain`, `lemma`, `script`, `pronunciation`, `context`, `examples`).
 - Mark `verdict="DELETE", action="DELETE"` ONLY for pure non-lexical junk ("11th", "11.", "1st", "1337", page headers "136brodeln –B ruc h", copyright notices, standalone alphabet letters with no real meaning).
 - NEVER mark `DELETE` when `cleanHint` is given or valid definitions exist: instead use `verdict="NEEDS_FIX", action="FIX"` and `text=cleanHint`.
 - NEVER alter or delete valid chemical locants ("1-Hexanol", "1-Pentanol", "1-Propanol", "1,2-Butadien"), dates ("11. September"), times ("1 Uhr"), or valid compounds ("14K", "24/7", "9/11").
-- For TR & EN nouns: `article=null`, `gender=null`."""
+- For TR & EN nouns: `article=null`, `gender=null`.
+- For non-NOUN POS: `article=null`, `gender=null`, `plural=null`, `genitive=null`.
+- For non-VERB POS: `pastTense=null`, `pastParticiple=null`, `presentParticiple=null`, `auxiliary=null`, `conjugation=null`, `conjugationClass=null`, `isRegular=null`, `isSeparable=null`, `isReflexive=null`, `verbPrefix=null`, `aspect=null`, `aspectPair=null`."""
 
 
 def save_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -745,12 +783,230 @@ def purge_junk_row_tx(conn: psycopg2.extensions.connection, term_row: dict[str, 
         raise
 
 
-def apply_fix_row_tx(conn: psycopg2.extensions.connection, term_id: str, fix: dict[str, Any], dry_run: bool) -> str:
+def _clean_opt_text(val: Any, max_len: int = 1000) -> str | None:
+    if val is None:
+        return None
+    s = re.sub(r"\s+", " ", str(val)).strip()
+    if not s or s.lower() in {"null", "none", "n/a", "undefined", "-"}:
+        return None
+    return s[:max_len]
+
+
+def _format_csv_list(val: Any, max_len: int = 500) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple, set)):
+        parts: list[str] = []
+        seen: set[str] = set()
+        for item in val:
+            s = re.sub(r"\s+", " ", str(item or "")).strip()
+            if s and s.lower() not in seen and s.lower() not in {"null", "none", "n/a", "-"}:
+                seen.add(s.lower())
+                parts.append(s)
+        return (", ".join(parts))[:max_len] if parts else None
+    return _clean_opt_text(val, max_len=max_len)
+
+
+def _to_json_param(val: Any) -> Json | None:
+    if isinstance(val, (dict, list)) and val:
+        return Json(val)
+    return None
+
+
+def _norm_secondary_domains(raw_val: Any, primary_domain: str) -> list[str]:
+    out: list[str] = []
+    if not isinstance(raw_val, (list, tuple)):
+        return out
+    for sd in raw_val:
+        nd = normalize_domain(sd, "")
+        if nd and nd != primary_domain and nd not in out:
+            out.append(nd)
+        if len(out) >= 4:
+            break
+    return out
+
+
+def _unpack_headword_metadata(
+    text: str,
+    lang: str,
+    pos: str | None = None,
+    definitions: list[dict[str, Any]] | None = None,
+) -> tuple[str, str | None, str | None, str | None, list[str], str]:
+    """Extract (cleaned_text, register, usage_note, suggested_pos, context_tags, action) via extract_headword_metadata."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return "", None, None, None, [], "delete"
+    meta = extract_headword_metadata(raw, lang=lang, pos=pos, definitions=definitions)
+    if not isinstance(meta, dict):
+        return raw, None, None, None, [], "keep"
+    cleaned = re.sub(r"\s+", " ", str(meta.get("cleaned_text") or raw)).strip()
+    reg = str(meta.get("register") or "").strip().upper() or None
+    if reg and reg not in VALID_REGISTER:
+        reg = None
+    note = _clean_opt_text(meta.get("usage_note"), 320)
+    sug_pos = str(meta.get("suggested_pos") or "").strip().upper() or None
+    if sug_pos and sug_pos not in VALID_POS:
+        sug_pos = None
+    ctx_tags = [str(t).strip().lower()[:48] for t in (meta.get("context_tags") or []) if str(t).strip()]
+    action = str(meta.get("action") or "keep").strip().lower()
+    return cleaned or raw, reg, note, sug_pos, ctx_tags, action
+
+
+def _enrich_language_helpers(
+    san: dict[str, Any],
+    cleaned_text: str,
+    lang: str,
+    pos: str | None,
+    extra_tags: list[str] | None = None,
+) -> None:
+    """Fill canonical conjugationClass, TR vowelHarmony, RU/SR/MK transliteration, affix POS, and extra tags."""
+    if not pos and cleaned_text:
+        affix_pos = classify_affix(cleaned_text, pos=None)
+        if isinstance(affix_pos, str) and affix_pos.upper() in VALID_POS:
+            san["partOfSpeech"] = affix_pos.upper()
+            pos = san["partOfSpeech"]
+    if pos == "VERB" and san.get("conjugationClass"):
+        norm_conj = normalize_conjugation_class(san["conjugationClass"], lang=lang, pos="VERB")
+        san["conjugationClass"] = norm_conj
+    if lang == "TR" and not san.get("vowelHarmony") and cleaned_text:
+        vh = compute_tr_vowel_harmony(cleaned_text)
+        if vh:
+            san["vowelHarmony"] = str(vh)[:160]
+    if lang in {"RU", "SR", "MK"} and not san.get("transliteration") and cleaned_text:
+        if re.search(r"[\u0400-\u04FF]", cleaned_text):
+            tr_lat = transliterate_cyrillic(cleaned_text, lang=lang)
+            if tr_lat:
+                san["transliteration"] = str(tr_lat)[:180]
+    if extra_tags:
+        merged_tags = list(san.get("contextTags") or [])
+        for tg in extra_tags:
+            if tg and tg not in merged_tags:
+                merged_tags.append(tg)
+            if len(merged_tags) >= 6:
+                break
+        san["contextTags"] = merged_tags
+
+
+def _build_term_pos_update_parts(
+    pos: str | None,
+    san: dict[str, Any],
+) -> tuple[list[str], list[Any]]:
+    """Build parameterized SET clauses with strict POS-aware clearing for Term."""
+    is_noun = pos == "NOUN"
+    is_verb = pos == "VERB"
+    is_adj_adv = pos in {"ADJECTIVE", "ADVERB"}
+    is_declinable = pos in {"NOUN", "ADJECTIVE", "PRONOUN"}
+
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if pos is not None and not is_noun:
+        clauses.extend([
+            "article = NULL",
+            "gender = NULL",
+            "plural = NULL",
+            "genitive = NULL",
+            "animacy = NULL",
+            '"definiteForm" = NULL',
+            '"declensionClass" = NULL',
+        ])
+    else:
+        clauses.extend([
+            'gender = %s::"Gender"',
+            "article = %s",
+            "plural = COALESCE(%s, plural)",
+            "genitive = COALESCE(%s, genitive)",
+            'animacy = COALESCE(%s::"Animacy", animacy)',
+            '"definiteForm" = COALESCE(%s, "definiteForm")',
+            '"declensionClass" = COALESCE(%s, "declensionClass")',
+        ])
+        params.extend([
+            san.get("gender"),
+            san.get("article"),
+            san.get("plural"),
+            san.get("genitive"),
+            san.get("animacy"),
+            san.get("definiteForm"),
+            san.get("declensionClass"),
+        ])
+
+    if pos is not None and not is_verb:
+        clauses.extend([
+            '"pastTense" = NULL',
+            '"pastParticiple" = NULL',
+            '"presentParticiple" = NULL',
+            "auxiliary = NULL",
+            "conjugation = NULL",
+            '"isRegular" = NULL',
+            '"isSeparable" = NULL',
+            '"isReflexive" = NULL',
+            '"verbPrefix" = NULL',
+            "aspect = NULL",
+            '"aspectPair" = NULL',
+            '"conjugationClass" = NULL',
+        ])
+    else:
+        clauses.extend([
+            '"pastTense" = COALESCE(%s, "pastTense")',
+            '"pastParticiple" = COALESCE(%s, "pastParticiple")',
+            '"presentParticiple" = COALESCE(%s, "presentParticiple")',
+            "auxiliary = COALESCE(%s, auxiliary)",
+            "conjugation = COALESCE(%s::jsonb, conjugation)",
+            '"isRegular" = COALESCE(%s, "isRegular")',
+            '"isSeparable" = COALESCE(%s, "isSeparable")',
+            '"isReflexive" = COALESCE(%s, "isReflexive")',
+            '"verbPrefix" = COALESCE(%s, "verbPrefix")',
+            'aspect = COALESCE(%s::"VerbAspect", aspect)',
+            '"aspectPair" = COALESCE(%s, "aspectPair")',
+            '"conjugationClass" = COALESCE(%s, "conjugationClass")',
+        ])
+        params.extend([
+            san.get("pastTense"),
+            san.get("pastParticiple"),
+            san.get("presentParticiple"),
+            san.get("auxiliary"),
+            _to_json_param(san.get("conjugation")),
+            san.get("isRegular"),
+            san.get("isSeparable"),
+            san.get("isReflexive"),
+            san.get("verbPrefix"),
+            san.get("aspect"),
+            san.get("aspectPair"),
+            san.get("conjugationClass"),
+        ])
+
+    if pos is not None and not is_adj_adv:
+        clauses.extend(["comparative = NULL", "superlative = NULL"])
+    else:
+        clauses.extend([
+            "comparative = COALESCE(%s, comparative)",
+            "superlative = COALESCE(%s, superlative)",
+        ])
+        params.extend([san.get("comparative"), san.get("superlative")])
+
+    if pos is not None and not is_declinable:
+        clauses.append("declension = NULL")
+    else:
+        clauses.append("declension = COALESCE(%s::jsonb, declension)")
+        params.append(_to_json_param(san.get("declension")))
+
+    return clauses, params
+
+
+def apply_fix_row_tx(
+    conn: psycopg2.extensions.connection,
+    term_id: str,
+    fix: dict[str, Any],
+    dry_run: bool,
+    *,
+    max_examples_domain: int = 5,
+    max_examples_general: int = 8,
+) -> str:
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT id, lang, "partOfSpeech"::text AS "partOfSpeech", level::text AS level,
+                SELECT id, text, lang, slug, "partOfSpeech"::text AS "partOfSpeech", level::text AS level,
                        script, lemma, "primaryDomain"::text AS "primaryDomain"
                 FROM "Term" WHERE id = %s FOR UPDATE
                 """,
@@ -770,8 +1026,13 @@ def apply_fix_row_tx(conn: psycopg2.extensions.connection, term_id: str, fix: di
             if pos not in VALID_POS:
                 pos = curr["partOfSpeech"]
 
-            text = re.sub(r"\s+", " ", str(fix.get("text") or "")).strip()
-            act, cleaned_text, _ = classify_headword(text, lang=lang, pos=pos)
+            raw_text = re.sub(r"\s+", " ", str(fix.get("text") or curr["text"] or "")).strip()
+            cleaned_text, meta_reg, meta_note, meta_pos, meta_tags, act = _unpack_headword_metadata(
+                raw_text, lang, pos=pos, definitions=fix.get("definitions")
+            )
+            if not pos and meta_pos:
+                pos = meta_pos
+
             if act == "delete" or not cleaned_text:
                 conn.rollback()
                 return "skipped_invalid_target_text"
@@ -780,22 +1041,46 @@ def apply_fix_row_tx(conn: psycopg2.extensions.connection, term_id: str, fix: di
                 {**fix, "text": cleaned_text, "lang": lang, "partOfSpeech": pos},
                 src_lang=lang,
             )
+            pos = san.get("partOfSpeech") or pos
+            _enrich_language_helpers(san, cleaned_text, lang, pos, extra_tags=meta_tags)
+            pos = san.get("partOfSpeech") or pos
+
             if san["level"] == "UNKNOWN" and curr["level"] and curr["level"] != "UNKNOWN":
                 san["level"] = curr["level"]
             if san["primaryDomain"] == "GENERAL" and curr["primaryDomain"] and curr["primaryDomain"] != "GENERAL":
                 san["primaryDomain"] = curr["primaryDomain"]
+
+            etymology = _clean_opt_text(fix.get("etymology"), 2000)
+            synonyms = _format_csv_list(fix.get("synonyms"), 600)
+            antonyms = _format_csv_list(fix.get("antonyms"), 600)
+            case_matrix_param = _to_json_param(san.get("caseMatrix")) if (pos is None or pos in {"VERB", "PREPOSITION", "ADJECTIVE", "NOUN"}) else None
+            semantic_rel_param = _to_json_param(san.get("semanticRelations"))
+            grammar_prof_param = _to_json_param(san.get("grammarProfile"))
 
             edit_note = f"lexiforge-nim: {str(fix.get('reason') or 'verified')[:180]}"
 
             collision = None
             if pos:
                 cur.execute(
-                    'SELECT id FROM "Term" WHERE text = %s AND lang = %s AND "partOfSpeech" = %s::"PartOfSpeech" AND id <> %s FOR UPDATE',
+                    'SELECT id, slug FROM "Term" WHERE text = %s AND lang = %s AND "partOfSpeech" = %s::"PartOfSpeech" AND id <> %s FOR UPDATE',
                     (cleaned_text, lang, pos, term_id),
+                )
+                collision = cur.fetchone()
+                if not collision:
+                    cur.execute(
+                        'SELECT id, slug FROM "Term" WHERE text = %s AND lang = %s AND "partOfSpeech" IS NULL AND id <> %s LIMIT 1 FOR UPDATE',
+                        (cleaned_text, lang, term_id),
+                    )
+                    collision = cur.fetchone()
+            else:
+                cur.execute(
+                    'SELECT id, slug FROM "Term" WHERE text = %s AND lang = %s AND id <> %s ORDER BY ("partOfSpeech" IS NULL) DESC LIMIT 1 FOR UPDATE',
+                    (cleaned_text, lang, term_id),
                 )
                 collision = cur.fetchone()
 
             kept_def_ids: list[str] = []
+            def_id_by_domain: dict[str, str] = {}
             for d in san.get("definitions") or []:
                 did = d.get("id")
                 meaning = re.sub(r"\s+", " ", str(d.get("meaning") or "")).strip()
@@ -805,107 +1090,145 @@ def apply_fix_row_tx(conn: psycopg2.extensions.connection, term_id: str, fix: di
                 if d_lang not in VALID_LANGS or d_lang == lang:
                     continue
                 dom = normalize_domain(d.get("domain"), san["primaryDomain"])
+                d_sec_doms = _norm_secondary_domains(d.get("secondaryDomains"), dom)
                 reg = str(d.get("register") or "NEUTRAL").upper()
                 if reg not in VALID_REGISTER:
                     reg = "NEUTRAL"
+                if reg == "NEUTRAL" and meta_reg:
+                    reg = meta_reg
+                d_context = _clean_opt_text(d.get("context"), 400)
+                d_usage = _clean_opt_text(d.get("usageNote"), 500) or meta_note
                 cur.execute(
                     """
                     UPDATE "Definition"
-                    SET meaning = %s, language = %s, domain = %s::"Domain",
+                    SET meaning = %s,
+                        language = %s,
+                        domain = %s::"Domain",
+                        "secondaryDomains" = CASE WHEN cardinality(%s::"Domain"[]) > 0 THEN %s::"Domain"[] ELSE "secondaryDomains" END,
                         register = %s::"Register",
-                        "contextTags" = %s::text[], "editNote" = %s, "updatedAt" = NOW()
+                        context = COALESCE(%s, context),
+                        "usageNote" = COALESCE(%s, "usageNote"),
+                        "qualityScore" = GREATEST("qualityScore", 80),
+                        "contextTags" = %s::text[],
+                        "editNote" = %s,
+                        "updatedAt" = NOW()
                     WHERE id = %s AND "termId" = %s
                     """,
-                    (meaning, d_lang, dom, reg, san["contextTags"], edit_note, did, term_id),
+                    (
+                        meaning, d_lang, dom,
+                        d_sec_doms, d_sec_doms,
+                        reg, d_context, d_usage,
+                        san["contextTags"], edit_note, did, term_id,
+                    ),
                 )
                 if cur.rowcount > 0:
                     kept_def_ids.append(did)
+                    def_id_by_domain.setdefault(dom, did)
 
             target_id = term_id
             if collision:
                 target_id = collision["id"]
-                cur.execute('UPDATE "Definition" SET "termId" = %s, "updatedAt" = NOW() WHERE "termId" = %s', (target_id, term_id))
-                cur.execute('UPDATE "Example" SET "termId" = %s WHERE "termId" = %s', (target_id, term_id))
-                cur.execute('UPDATE "GlossaryEntry" SET "termId" = %s WHERE "termId" = %s', (target_id, term_id))
-                cur.execute('UPDATE "Term" SET "parentTermId" = %s WHERE "parentTermId" = %s AND id <> %s', (target_id, term_id, target_id))
-                cur.execute('UPDATE "Term" SET "parentTermId" = NULL WHERE "parentTermId" = %s AND id = %s', (term_id, target_id))
-                cur.execute('DELETE FROM "Term" WHERE id = %s', (term_id,))
+                merge_term_into_tx(cur, term_id, target_id, target_lang=lang)
                 action = f"merged_into:{target_id}"
             else:
                 action = "updated"
 
+            target_slug_curr = collision.get("slug") if collision else curr.get("slug")
+            if cleaned_text != curr["text"] or lang != curr["lang"] or not target_slug_curr:
+                next_slug = build_unique_slug_tx(cur, lang, cleaned_text, exclude_id=target_id)
+            else:
+                next_slug = target_slug_curr
+
+            pos_clauses, pos_params = _build_term_pos_update_parts(pos, san)
+            set_clauses = [
+                "text = %s",
+                "lang = %s",
+                "slug = %s",
+                '"partOfSpeech" = %s::"PartOfSpeech"',
+                *pos_clauses,
+                'pronunciation = COALESCE(%s, pronunciation)',
+                'syllables = COALESCE(%s, syllables)',
+                'etymology = COALESCE(%s, etymology)',
+                'synonyms = COALESCE(%s, synonyms)',
+                'antonyms = COALESCE(%s, antonyms)',
+                '"caseMatrix" = COALESCE(%s::jsonb, "caseMatrix")',
+                '"semanticRelations" = COALESCE(%s::jsonb, "semanticRelations")',
+                'level = %s::"LanguageLevel"',
+                'script = %s',
+                'transliteration = %s',
+                'lemma = COALESCE(%s, lemma)',
+                '"vowelHarmony" = COALESCE(%s, "vowelHarmony")',
+                '"grammarProfile" = COALESCE(%s::jsonb, "grammarProfile")',
+                '"primaryDomain" = %s::"Domain"',
+                '"secondaryDomains" = %s::"Domain"[]',
+                '"contextTags" = %s::text[]',
+                '"qualityScore" = GREATEST("qualityScore", 85)',
+                '"enrichedAt" = NOW()',
+                '"editNote" = %s',
+                '"updatedAt" = NOW()',
+            ]
+            update_params = [
+                cleaned_text, lang, next_slug, pos,
+                *pos_params,
+                san.get("pronunciation"), san.get("syllables"),
+                etymology, synonyms, antonyms,
+                case_matrix_param, semantic_rel_param,
+                san["level"], san.get("script"), san.get("transliteration"),
+                san.get("lemma"), san.get("vowelHarmony"), grammar_prof_param,
+                san["primaryDomain"], san["secondaryDomains"], san["contextTags"],
+                edit_note,
+                target_id,
+            ]
             cur.execute(
-                """
-                UPDATE "Term"
-                SET text = %s, lang = %s, "partOfSpeech" = %s::"PartOfSpeech",
-                    gender = %s::"Gender", article = %s,
-                    plural = COALESCE(%s, plural),
-                    genitive = COALESCE(%s, genitive),
-                    comparative = COALESCE(%s, comparative),
-                    superlative = COALESCE(%s, superlative),
-                    "pastTense" = COALESCE(%s, "pastTense"),
-                    "pastParticiple" = COALESCE(%s, "pastParticiple"),
-                    "presentParticiple" = COALESCE(%s, "presentParticiple"),
-                    auxiliary = COALESCE(%s, auxiliary),
-                    "isRegular" = COALESCE(%s, "isRegular"),
-                    "isSeparable" = COALESCE(%s, "isSeparable"),
-                    "isReflexive" = COALESCE(%s, "isReflexive"),
-                    "verbPrefix" = COALESCE(%s, "verbPrefix"),
-                    pronunciation = COALESCE(%s, pronunciation),
-                    syllables = COALESCE(%s, syllables),
-                    level = %s::"LanguageLevel",
-                    script = %s,
-                    transliteration = %s,
-                    lemma = COALESCE(%s, lemma),
-                    animacy = %s::"Animacy",
-                    aspect = %s::"VerbAspect",
-                    "aspectPair" = COALESCE(%s, "aspectPair"),
-                    "declensionClass" = COALESCE(%s, "declensionClass"),
-                    "conjugationClass" = COALESCE(%s, "conjugationClass"),
-                    "definiteForm" = COALESCE(%s, "definiteForm"),
-                    "vowelHarmony" = COALESCE(%s, "vowelHarmony"),
-                    "grammarProfile" = COALESCE(%s::jsonb, "grammarProfile"),
-                    "primaryDomain" = %s::"Domain",
-                    "secondaryDomains" = %s::"Domain"[],
-                    "contextTags" = %s::text[],
-                    "qualityScore" = GREATEST("qualityScore", 85),
-                    "enrichedAt" = NOW(), "editNote" = %s, "updatedAt" = NOW()
-                WHERE id = %s
-                """,
-                (
-                    cleaned_text, lang, pos, san.get("gender"), san.get("article"),
-                    san.get("plural"), san.get("genitive"), san.get("comparative"), san.get("superlative"),
-                    san.get("pastTense"), san.get("pastParticiple"), san.get("presentParticiple"),
-                    san.get("auxiliary"), san.get("isRegular"), san.get("isSeparable"), san.get("isReflexive"),
-                    san.get("verbPrefix"), san.get("pronunciation"), san.get("syllables"),
-                    san["level"], san.get("script"), san.get("transliteration"), san.get("lemma"),
-                    san.get("animacy"), san.get("aspect"), san.get("aspectPair"),
-                    san.get("declensionClass"), san.get("conjugationClass"), san.get("definiteForm"),
-                    san.get("vowelHarmony"), Json(san["grammarProfile"]) if san.get("grammarProfile") else None,
-                    san["primaryDomain"], san["secondaryDomains"], san["contextTags"],
-                    edit_note, target_id,
-                ),
+                f'UPDATE "Term" SET {", ".join(set_clauses)} WHERE id = %s',
+                tuple(update_params),
             )
 
+            if lang != curr["lang"] or collision:
+                cur.execute(
+                    'UPDATE "Example" SET "sourceLang" = %s WHERE "termId" = %s AND ("sourceLang" IS NULL OR "sourceLang" <> %s)',
+                    (lang, target_id, lang),
+                )
+
             first_def_id = kept_def_ids[0] if kept_def_ids else None
-            for ex in (fix.get("examples") or [])[:2]:
+            for ex in (fix.get("examples") or [])[:4]:
+                if not isinstance(ex, dict):
+                    continue
                 sent = re.sub(r"\s+", " ", str(ex.get("sentence") or "")).strip()
                 tr = re.sub(r"\s+", " ", str(ex.get("translation") or "")).strip()
                 if not sent or not tr or sent.lower() == tr.lower():
                     continue
-                cur.execute('SELECT 1 FROM "Example" WHERE "termId" = %s AND lower(trim(sentence)) = lower(trim(%s)) LIMIT 1', (target_id, sent))
+                cur.execute(
+                    'SELECT 1 FROM "Example" WHERE "termId" = %s AND lower(trim(sentence)) = lower(trim(%s)) LIMIT 1',
+                    (target_id, sent),
+                )
                 if cur.fetchone():
                     continue
                 tlang = str(ex.get("translationLang") or ("TR" if lang != "TR" else "EN")).upper()
                 if tlang not in VALID_LANGS:
                     tlang = "TR"
+                ex_dom = normalize_domain(ex.get("domain"), san["primaryDomain"])
+                cur.execute(
+                    'SELECT COUNT(*) AS cnt FROM "Example" WHERE "termId" = %s AND "translationLang" = %s AND domain = %s::"Domain"',
+                    (target_id, tlang, ex_dom),
+                )
+                cnt_row = cur.fetchone()
+                existing_cnt = int(cnt_row["cnt"] if isinstance(cnt_row, dict) else cnt_row[0])
+                if (ex_dom != "GENERAL" and existing_cnt >= max_examples_domain) or (
+                    ex_dom == "GENERAL" and existing_cnt >= max_examples_general
+                ):
+                    continue
+                ex_lvl = str(ex.get("level") or san["level"]).strip().upper()
+                if ex_lvl not in VALID_LEVEL:
+                    ex_lvl = san["level"]
+                linked_def_id = def_id_by_domain.get(ex_dom) or first_def_id
                 cur.execute(
                     """
                     INSERT INTO "Example" (id, "termId", "definitionId", sentence, translation, "translationLang",
                         domain, level, "sourceLang", "isAiGenerated", source, "createdAt")
                     VALUES (%s, %s, %s, %s, %s, %s, %s::"Domain", %s::"LanguageLevel", %s, true, 'lexiforge-nim', NOW())
                     """,
-                    (str(uuid.uuid4()), target_id, first_def_id, sent, tr, tlang, san["primaryDomain"], san["level"], lang),
+                    (str(uuid.uuid4()), target_id, linked_def_id, sent, tr, tlang, ex_dom, ex_lvl, lang),
                 )
 
         if dry_run:
@@ -936,14 +1259,35 @@ def upsert_external_term_tx(
             if pos not in VALID_POS:
                 pos = None
 
-            text = re.sub(r"\s+", " ", str(fix.get("text") or orig.get("text") or "")).strip()
-            act, cleaned_text, _ = classify_headword(text, lang=lang, pos=pos)
+            raw_text = re.sub(r"\s+", " ", str(fix.get("text") or orig.get("text") or "")).strip()
+            cleaned_text, meta_reg, meta_note, meta_pos, meta_tags, act = _unpack_headword_metadata(
+                raw_text, lang, pos=pos, definitions=fix.get("definitions") or orig.get("definitions")
+            )
+            if not pos and meta_pos:
+                pos = meta_pos
+
             if act == "delete" or not cleaned_text:
                 conn.rollback()
                 return "skipped_invalid_external_text"
 
             san = sanitize_grammar_fields({**orig, **fix, "text": cleaned_text, "lang": lang, "partOfSpeech": pos}, src_lang=lang)
-            pos = san.get("partOfSpeech")
+            pos = san.get("partOfSpeech") or pos
+            _enrich_language_helpers(san, cleaned_text, lang, pos, extra_tags=meta_tags)
+            pos = san.get("partOfSpeech") or pos
+
+            is_noun = pos == "NOUN"
+            is_verb = pos == "VERB"
+            is_adj_adv = pos in {"ADJECTIVE", "ADVERB"}
+            is_declinable = pos in {"NOUN", "ADJECTIVE", "PRONOUN"}
+
+            noun_ok = pos is None or is_noun
+            verb_ok = pos is None or is_verb
+            adj_adv_ok = pos is None or is_adj_adv
+            decl_ok = pos is None or is_declinable
+
+            etymology = _clean_opt_text(fix.get("etymology") or orig.get("etymology"), 2000)
+            synonyms = _format_csv_list(fix.get("synonyms") or orig.get("synonyms"), 600)
+            antonyms = _format_csv_list(fix.get("antonyms") or orig.get("antonyms"), 600)
 
             cur.execute(
                 """
@@ -964,29 +1308,65 @@ def upsert_external_term_tx(
                 mode_tag = "updated_existing"
             else:
                 term_id = str(uuid.uuid4())
+                new_slug = build_unique_slug_tx(cur, lang, cleaned_text)
                 mode_tag = "inserted_new"
                 cur.execute(
                     """
                     INSERT INTO "Term" (
-                        id, text, lang, "partOfSpeech", gender, article, plural,
+                        id, text, lang, slug, "partOfSpeech", gender, article, plural, genitive,
+                        comparative, superlative,
+                        "pastTense", "pastParticiple", "presentParticiple", auxiliary, conjugation,
+                        "isRegular", "isSeparable", "isReflexive", "verbPrefix",
+                        pronunciation, syllables, declension, "caseMatrix", etymology,
+                        synonyms, antonyms, "semanticRelations",
                         level, script, transliteration, lemma, animacy, aspect, "aspectPair",
                         "declensionClass", "conjugationClass", "definiteForm", "vowelHarmony",
                         "grammarProfile", "primaryDomain", "secondaryDomains", "contextTags",
                         "qualityScore", "enrichedAt", source, "editNote", "createdAt", "updatedAt"
                     )
                     VALUES (
-                        %s, %s, %s, %s::"PartOfSpeech", %s::"Gender", %s, %s,
+                        %s, %s, %s, %s, %s::"PartOfSpeech", %s::"Gender", %s, %s, %s,
+                        %s, %s,
+                        %s, %s, %s, %s, %s::jsonb,
+                        %s, %s, %s, %s,
+                        %s, %s, %s::jsonb, %s::jsonb, %s,
+                        %s, %s, %s::jsonb,
                         %s::"LanguageLevel", %s, %s, %s, %s::"Animacy", %s::"VerbAspect", %s,
                         %s, %s, %s, %s, %s::jsonb, %s::"Domain", %s::"Domain"[], %s::text[],
                         85, NOW(), %s, %s, NOW(), NOW()
                     )
                     """,
                     (
-                        term_id, cleaned_text, lang, pos, san.get("gender"), san.get("article"), san.get("plural"),
+                        term_id, cleaned_text, lang, new_slug, pos,
+                        san.get("gender") if noun_ok else None,
+                        san.get("article") if noun_ok else None,
+                        san.get("plural") if noun_ok else None,
+                        san.get("genitive") if noun_ok else None,
+                        san.get("comparative") if adj_adv_ok else None,
+                        san.get("superlative") if adj_adv_ok else None,
+                        san.get("pastTense") if verb_ok else None,
+                        san.get("pastParticiple") if verb_ok else None,
+                        san.get("presentParticiple") if verb_ok else None,
+                        san.get("auxiliary") if verb_ok else None,
+                        _to_json_param(san.get("conjugation")) if verb_ok else None,
+                        san.get("isRegular") if verb_ok else None,
+                        san.get("isSeparable") if verb_ok else None,
+                        san.get("isReflexive") if verb_ok else None,
+                        san.get("verbPrefix") if verb_ok else None,
+                        san.get("pronunciation"), san.get("syllables"),
+                        _to_json_param(san.get("declension")) if decl_ok else None,
+                        _to_json_param(san.get("caseMatrix")) if (pos is None or pos in {"VERB", "PREPOSITION", "ADJECTIVE", "NOUN"}) else None,
+                        etymology, synonyms, antonyms,
+                        _to_json_param(san.get("semanticRelations")),
                         san["level"], san.get("script"), san.get("transliteration"), san.get("lemma"),
-                        san.get("animacy"), san.get("aspect"), san.get("aspectPair"),
-                        san.get("declensionClass"), san.get("conjugationClass"), san.get("definiteForm"),
-                        san.get("vowelHarmony"), Json(san["grammarProfile"]) if san.get("grammarProfile") else None,
+                        san.get("animacy") if noun_ok else None,
+                        san.get("aspect") if verb_ok else None,
+                        san.get("aspectPair") if verb_ok else None,
+                        san.get("declensionClass") if noun_ok else None,
+                        san.get("conjugationClass") if verb_ok else None,
+                        san.get("definiteForm") if noun_ok else None,
+                        san.get("vowelHarmony"),
+                        _to_json_param(san.get("grammarProfile")),
                         san["primaryDomain"], san["secondaryDomains"], san["contextTags"],
                         orig.get("source") or "lexiforge_sync", edit_note,
                     ),
@@ -1000,9 +1380,14 @@ def upsert_external_term_tx(
                 if d_lang not in VALID_LANGS or d_lang == lang:
                     continue
                 dom = normalize_domain(d.get("domain"), san["primaryDomain"])
+                d_sec_doms = _norm_secondary_domains(d.get("secondaryDomains"), dom)
                 reg = str(d.get("register") or "NEUTRAL").upper()
                 if reg not in VALID_REGISTER:
                     reg = "NEUTRAL"
+                if reg == "NEUTRAL" and meta_reg:
+                    reg = meta_reg
+                d_context = _clean_opt_text(d.get("context"), 400)
+                d_usage = _clean_opt_text(d.get("usageNote"), 500) or meta_note
                 cur.execute(
                     'SELECT 1 FROM "Definition" WHERE "termId" = %s AND language = %s AND lower(trim(meaning)) = lower(trim(%s)) LIMIT 1',
                     (term_id, d_lang, meaning),
@@ -1011,12 +1396,16 @@ def upsert_external_term_tx(
                     cur.execute(
                         """
                         INSERT INTO "Definition" (
-                            id, "termId", meaning, domain, register, "contextTags",
-                            "authorId", language, "isApproved", "sourceCitation", "editNote", "createdAt", "updatedAt"
+                            id, "termId", meaning, context, "usageNote", domain, "secondaryDomains", register,
+                            "contextTags", "qualityScore", "authorId", language, "isApproved",
+                            "sourceCitation", "editNote", "createdAt", "updatedAt"
                         )
-                        VALUES (%s, %s, %s, %s::"Domain", %s::"Register", %s::text[], %s, %s, true, 'LexiForge-NIM', %s, NOW(), NOW())
+                        VALUES (%s, %s, %s, %s, %s, %s::"Domain", %s::"Domain"[], %s::"Register", %s::text[], 80, %s, %s, true, 'LexiForge-NIM', %s, NOW(), NOW())
                         """,
-                        (str(uuid.uuid4()), term_id, meaning, dom, reg, san["contextTags"], author_id, d_lang, edit_note),
+                        (
+                            str(uuid.uuid4()), term_id, meaning, d_context, d_usage, dom, d_sec_doms,
+                            reg, san["contextTags"], author_id, d_lang, edit_note,
+                        ),
                     )
 
         if dry_run:
@@ -1054,8 +1443,15 @@ def _attach_definitions(cur, rows: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 
 _TERM_SELECT_COLS = """
-    t.id AS "termId", t.text, t.lang, t."partOfSpeech"::text AS "partOfSpeech",
-    t.gender::text AS gender, t.article, t.plural, t.level::text AS level,
+    t.id AS "termId", t.text, t.lang, t.slug, t."partOfSpeech"::text AS "partOfSpeech",
+    t.gender::text AS gender, t.article, t.plural, t.genitive,
+    t.comparative, t.superlative,
+    t."pastTense", t."pastParticiple", t."presentParticiple", t.auxiliary,
+    t."isRegular", t."isSeparable", t."isReflexive", t."verbPrefix",
+    t.conjugation, t.declension, t."caseMatrix",
+    t.pronunciation, t.syllables, t.etymology,
+    t.synonyms, t.antonyms, t."semanticRelations",
+    t.level::text AS level,
     t.source, t."primaryDomain"::text AS "primaryDomain",
     t."secondaryDomains"::text[] AS "secondaryDomains",
     t."contextTags", t.script, t.transliteration, t.lemma,
@@ -1209,37 +1605,75 @@ def fetch_pair_chunk(
     last_id: str = "",
     chunk_size: int = 50,
     recheck: bool = False,
+    priority_tier: str = "all",
 ) -> list[dict[str, Any]]:
-    """Keyset-paginated chunk fetcher for one (src_lang, tgt_lang) pair."""
-    work_filter = ""
-    if not recheck:
-        work_filter = """
+    """Keyset-paginated chunk fetcher for one (src_lang, tgt_lang) pair with priority tier filtering."""
+    tier = str(priority_tier or "all").strip().lower()
+    tier1_sql = r"""(
+        t."partOfSpeech" IS NULL
+        OR (t.lang = 'DE' AND t."partOfSpeech" = 'NOUN' AND t.text ~ '^[a-zäöüß]')
+        OR (t.lang = 'DE' AND t."partOfSpeech" = 'VERB' AND t.text ~ '^[A-ZÄÖÜ]')
+        OR (t.lang = 'DE' AND t."partOfSpeech" = 'NOUN' AND (t.article IS NULL OR t.gender IS NULL))
+        OR d.language = t.lang
+        OR lower(trim(d.meaning)) = lower(trim(t.text))
+        OR (t."partOfSpeech" = 'VERB' AND t.plural IS NOT NULL)
+        OR (t."partOfSpeech" = 'NOUN' AND (
+            t."pastTense" IS NOT NULL OR t."pastParticiple" IS NOT NULL OR t."presentParticiple" IS NOT NULL
+            OR t.auxiliary IS NOT NULL OR t.conjugation IS NOT NULL OR t."conjugationClass" IS NOT NULL
+            OR t.aspect IS NOT NULL OR t."aspectPair" IS NOT NULL
+        ))
+        OR t.text ~ '[0-9]'
+        OR length(trim(t.text)) <= 1
+        OR t.text ~ '^[(\[{]|\(=|\(ugs\.|^[–—•*.,;:]|^©'
+        OR (t.lang IN ('TR', 'EN') AND t.article IS NOT NULL)
+        OR lower(coalesce(t.article, '')) IN ('f','m','n','s','adj','adv','v','is','pl')
+    )"""
+    tier2_sql = """(
+        t.level = 'UNKNOWN'
+        OR (t."partOfSpeech" = 'VERB' AND (t.conjugation IS NULL OR t."pastTense" IS NULL))
+        OR (t."partOfSpeech" IN ('NOUN', 'ADJECTIVE', 'PRONOUN') AND t.declension IS NULL)
+        OR (t."partOfSpeech" IN ('ADJECTIVE', 'ADVERB') AND t.comparative IS NULL)
+        OR (t.lang IN ('RU', 'SR', 'MK') AND t."partOfSpeech" = 'VERB' AND t.aspect IS NULL)
+        OR (t.lang IN ('RO', 'MK') AND t."partOfSpeech" = 'NOUN' AND t."definiteForm" IS NULL)
+    )"""
+    tier3_sql = """(
+        t.pronunciation IS NULL
+        OR t.syllables IS NULL
+        OR t.etymology IS NULL
+        OR t.synonyms IS NULL
+        OR t.antonyms IS NULL
+        OR d.context IS NULL
+    )"""
+
+    if tier == "1":
+        work_filter = f"AND {tier1_sql}"
+    elif tier == "2":
+        work_filter = f"AND {tier2_sql}"
+    elif tier == "3":
+        work_filter = f"AND {tier3_sql}"
+    elif not recheck:
+        work_filter = f"""
             AND (
                 t."enrichedAt" IS NULL
                 OR t."qualityScore" < 85
-                OR t."partOfSpeech" IS NULL
-                OR t.level = 'UNKNOWN'
                 OR t.lemma IS NULL
                 OR t.script IS NULL
-                OR t.text ~ '[0-9]'
-                OR length(trim(t.text)) <= 1
-                OR (t.lang IN ('TR', 'EN') AND t.article IS NOT NULL)
-                OR lower(coalesce(t.article, '')) IN ('f','m','n','s','adj','adv','v','is','pl')
-                OR d.language = t.lang
-                OR lower(trim(d.meaning)) = lower(trim(t.text))
+                OR {tier1_sql}
+                OR {tier2_sql}
+                OR {tier3_sql}
             )
         """
+    else:
+        work_filter = ""
+
     sql = f"""
-        SELECT {_TERM_SELECT_COLS},
-               d.id AS "_pair_def_id", d.meaning AS "_pair_meaning",
-               d.language AS "_pair_tgt_lang", d.domain::text AS "_pair_domain",
-               d.register::text AS "_pair_register"
+        SELECT {_TERM_SELECT_COLS}
         FROM "Term" t
         JOIN LATERAL (
-            SELECT id, meaning, language, domain, register
+            SELECT id, meaning, language, domain, register, context
             FROM "Definition" d
             WHERE d."termId" = t.id AND d.language = %s
-            ORDER BY (lower(trim(d.meaning)) = lower(trim(t.text))) DESC, d."updatedAt" ASC
+            ORDER BY (lower(trim(d.meaning)) = lower(trim(t.text))) DESC, d."qualityScore" ASC, d."updatedAt" ASC
             LIMIT 1
         ) d ON true
         WHERE t.lang = %s
@@ -1250,22 +1684,68 @@ def fetch_pair_chunk(
     """
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(sql, (tgt_lang, src_lang, last_id or "", max(1, chunk_size)))
-        out: list[dict[str, Any]] = []
-        for raw in cur.fetchall():
-            r = dict(raw)
-            def_item = {
-                "id": r.pop("_pair_def_id"),
-                "meaning": r.pop("_pair_meaning"),
-                "language": r.pop("_pair_tgt_lang"),
-                "domain": r.pop("_pair_domain"),
-                "register": r.pop("_pair_register"),
-            }
+        out: list[dict[str, Any]] = [dict(raw) for raw in cur.fetchall()]
+        if not out:
+            return out
+
+        tids = [r["termId"] for r in out]
+        cur.execute(
+            """
+            SELECT "termId", id, meaning, language, domain::text AS domain,
+                   "secondaryDomains"::text[] AS "secondaryDomains",
+                   register::text AS register, context, "usageNote"
+            FROM (
+                SELECT df.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY df."termId"
+                           ORDER BY (df.language = %s) DESC,
+                                    (df.context IS NULL) DESC,
+                                    df."qualityScore" ASC,
+                                    df."updatedAt" ASC
+                       ) AS rn
+                FROM "Definition" df
+                WHERE df."termId" = ANY(%s) AND df.language = %s
+            ) ranked
+            WHERE rn <= 6
+            ORDER BY "termId", rn ASC
+            """,
+            (tgt_lang, tids, tgt_lang),
+        )
+        defs_map: dict[str, list[dict[str, Any]]] = {tid: [] for tid in tids}
+        for d in cur.fetchall():
+            defs_map[d["termId"]].append({
+                "id": d["id"],
+                "meaning": d["meaning"],
+                "language": d["language"],
+                "domain": d["domain"],
+                "secondaryDomains": list(d.get("secondaryDomains") or []),
+                "register": d["register"],
+                "context": d.get("context"),
+                "usageNote": d.get("usageNote"),
+            })
+
+        cur.execute(
+            """
+            SELECT "termId", domain::text AS domain, COALESCE("translationLang", '') AS "translationLang",
+                   COUNT(*)::int AS cnt
+            FROM "Example"
+            WHERE "termId" = ANY(%s)
+            GROUP BY "termId", domain::text, COALESCE("translationLang", '')
+            """,
+            (tids,),
+        )
+        ex_counts_map: dict[str, dict[str, int]] = {tid: {} for tid in tids}
+        for row in cur.fetchall():
+            key = f"{row['domain']}|{row['translationLang'] or tgt_lang}"
+            ex_counts_map[row["termId"]][key] = int(row["cnt"])
+
+        for r in out:
             r["auditKey"] = f"{r['termId']}@{tgt_lang}"
             r["inDb"] = True
             r["targetLang"] = tgt_lang
             r["pair"] = f"{src_lang}->{tgt_lang}"
-            r["definitions"] = [def_item]
-            out.append(r)
+            r["definitions"] = defs_map.get(r["termId"], [])
+            r["exampleCounts"] = ex_counts_map.get(r["termId"], {})
         return out
 
 
@@ -1521,23 +2001,70 @@ def _append_jsonl(lock: threading.Lock, path: Path, event: dict[str, Any]) -> No
 
 
 def _build_nim_payload_item(r: dict[str, Any]) -> dict[str, Any]:
-    return {
+    pos = str(r.get("partOfSpeech") or "").upper() or None
+    lang = str(r.get("lang") or "").upper()
+    item: dict[str, Any] = {
         "termId": r["auditKey"],
         "text": r["text"],
         "cleanHint": r.get("clean_hint"),
         "detectedAnomalies": r.get("clean_reasons") or [],
-        "lang": r["lang"],
+        "lang": lang,
         "targetLang": r.get("targetLang"),
-        "partOfSpeech": r.get("partOfSpeech"),
-        "gender": r.get("gender"),
-        "article": r.get("article"),
-        "plural": r.get("plural"),
+        "partOfSpeech": pos,
         "level": r.get("level"),
         "script": r.get("script"),
         "lemma": r.get("lemma"),
         "primaryDomain": r.get("primaryDomain"),
-        "definitions": r.get("definitions", [])[:4],
+        "secondaryDomains": r.get("secondaryDomains") or [],
+        "pronunciation": r.get("pronunciation"),
+        "syllables": r.get("syllables"),
+        "etymology": r.get("etymology"),
+        "synonyms": r.get("synonyms"),
+        "antonyms": r.get("antonyms"),
+        "exampleCounts": r.get("exampleCounts") or {},
+        "definitions": r.get("definitions", [])[:6],
     }
+    if pos in (None, "NOUN"):
+        item.update({
+            "gender": r.get("gender"),
+            "article": r.get("article"),
+            "plural": r.get("plural"),
+            "genitive": r.get("genitive"),
+            "declensionClass": r.get("declensionClass"),
+        })
+        if lang in {"RU", "SR"}:
+            item["animacy"] = r.get("animacy")
+        if lang in {"RO", "MK"}:
+            item["definiteForm"] = r.get("definiteForm")
+    if pos in (None, "VERB"):
+        item.update({
+            "pastTense": r.get("pastTense"),
+            "pastParticiple": r.get("pastParticiple"),
+            "presentParticiple": r.get("presentParticiple"),
+            "auxiliary": r.get("auxiliary"),
+            "isRegular": r.get("isRegular"),
+            "isSeparable": r.get("isSeparable"),
+            "isReflexive": r.get("isReflexive"),
+            "verbPrefix": r.get("verbPrefix"),
+            "conjugationClass": r.get("conjugationClass"),
+            "hasConjugation": bool(r.get("conjugation")),
+            "hasCaseMatrix": bool(r.get("caseMatrix")),
+        })
+        if lang in {"RU", "SR", "MK"}:
+            item["aspect"] = r.get("aspect")
+            item["aspectPair"] = r.get("aspectPair")
+    if pos in (None, "ADJECTIVE", "ADVERB"):
+        item.update({
+            "comparative": r.get("comparative"),
+            "superlative": r.get("superlative"),
+        })
+    if pos in (None, "NOUN", "ADJECTIVE", "PRONOUN"):
+        item["hasDeclension"] = bool(r.get("declension"))
+    if lang in {"RU", "SR", "MK"}:
+        item["transliteration"] = r.get("transliteration")
+    if lang == "TR":
+        item["vowelHarmony"] = r.get("vowelHarmony")
+    return item
 
 
 def _apply_sql_item_tx(
@@ -1545,6 +2072,9 @@ def _apply_sql_item_tx(
     orig: dict[str, Any],
     raw_prop: dict[str, Any],
     dry_run: bool,
+    *,
+    max_examples_domain: int = 5,
+    max_examples_general: int = 8,
 ) -> tuple[str, str, dict[str, Any]]:
     """Run guarded Stage-2 SQL action on one entry; returns (stat_key, apply_action_str, guarded_prop)."""
     prop = _apply_stage2_guards(orig, raw_prop)
@@ -1567,10 +2097,26 @@ def _apply_sql_item_tx(
             return "dry_run", res, prop
         return ("inserted" if "inserted" in res else "updated"), res, prop
     if act_upper == "KEEP" and str(prop.get("verdict") or "").upper() == "CORRECT":
-        res = _run_tx_with_retry(conn, apply_fix_row_tx, tid, {**orig, **prop, "text": orig_text}, dry_run=dry_run)
+        res = _run_tx_with_retry(
+            conn,
+            apply_fix_row_tx,
+            tid,
+            {**orig, **prop, "text": orig_text},
+            dry_run=dry_run,
+            max_examples_domain=max_examples_domain,
+            max_examples_general=max_examples_general,
+        )
         return ("dry_run" if dry_run else "kept"), res, prop
 
-    res = _run_tx_with_retry(conn, apply_fix_row_tx, tid, prop, dry_run=dry_run)
+    res = _run_tx_with_retry(
+        conn,
+        apply_fix_row_tx,
+        tid,
+        prop,
+        dry_run=dry_run,
+        max_examples_domain=max_examples_domain,
+        max_examples_general=max_examples_general,
+    )
     if dry_run:
         return "dry_run", res, prop
     return ("merged" if "merged_into" in res else "updated"), res, prop
@@ -1690,7 +2236,13 @@ def run_pair_sweep_engine(
                             break
                         req_lim = args.chunk_size if args.limit <= 0 else min(args.chunk_size, args.limit - local_seen)
                         chunk = fetch_pair_chunk(
-                            wconn, src_lang, tgt_lang, last_id=last_id, chunk_size=req_lim, recheck=args.recheck
+                            wconn,
+                            src_lang,
+                            tgt_lang,
+                            last_id=last_id,
+                            chunk_size=req_lim,
+                            recheck=args.recheck,
+                            priority_tier=args.priority_tier,
                         )
                         if not chunk:
                             with state_lock:
@@ -1771,7 +2323,14 @@ def run_pair_sweep_engine(
                                 if not fix:
                                     continue
                                 try:
-                                    skey, apply_res, g_prop = _apply_sql_item_tx(wconn, r, fix, dry_run=args.dry_run)
+                                    skey, apply_res, g_prop = _apply_sql_item_tx(
+                                        wconn,
+                                        r,
+                                        fix,
+                                        dry_run=args.dry_run,
+                                        max_examples_domain=args.max_examples_domain,
+                                        max_examples_general=args.max_examples_general,
+                                    )
                                     chunk_fixed += 1
                                     with state_lock:
                                         _record_pair_outcome(agg_by_pair, agg_totals, r, g_prop)
@@ -1881,7 +2440,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="LexiForge NVIDIA NIM -> Glossa PostgreSQL Manual Audit & Repair CLI")
     parser.add_argument("--fetch-models", action="store_true", help="Fetch & live-probe NVIDIA NIM /v1/models and exit.")
     parser.add_argument("--source", choices=["db", "pdf", "json"], default="db", help="Input audit source (default: db).")
-    parser.add_argument("--mode", choices=["junk", "anomalies", "all", "pairs", "sweep"], default="anomalies", help="Audit mode (default: anomalies).")
+    parser.add_argument("--mode", choices=["junk", "anomalies", "all", "pairs", "sweep", "fast-clean"], default="anomalies", help="Audit mode (default: anomalies).")
+    parser.add_argument("--priority-tier", choices=["1", "2", "3", "all"], default="all", help="Priority tier filter for --mode sweep (default: all).")
+    parser.add_argument("--max-examples-domain", type=int, default=5, help="Max examples per non-GENERAL domain and translationLang (default: 5).")
+    parser.add_argument("--max-examples-general", type=int, default=8, help="Max GENERAL examples per translationLang (default: 8).")
+    parser.add_argument("--batch-size-sql", type=int, default=10000, help="SQL batch size for --mode fast-clean (default: 10000).")
+    parser.add_argument("--backup-path", default=None, help="Optional backup file path for --mode fast-clean.")
     parser.add_argument("--per-pair", type=int, default=3, help="Sample size per language pair in --mode pairs (default: 3).")
     parser.add_argument("--chunk-size", type=int, default=50, help="Keyset chunk size for sweep / unlimited streaming (default: 50).")
     parser.add_argument("--lang-pair", help="Filter single language pair like DE-TR.")
@@ -1908,6 +2472,59 @@ def main() -> int:
     t_start = time.perf_counter()
     lang_pair_filter = _parse_lang_pair(args.lang_pair)
     db_url, api_keys = load_env_values(Path(args.env_file) if args.env_file else None)
+
+    if args.mode == "fast-clean":
+        print(
+            f"[Fast Clean] Starting deterministic SQL cleanup | dry_run={args.dry_run} "
+            f"max_examples_domain={args.max_examples_domain} max_examples_general={args.max_examples_general} "
+            f"batch_size_sql={args.batch_size_sql} backup_path={args.backup_path}",
+            flush=True,
+        )
+        fc_conn = psycopg2.connect(db_url)
+        fc_conn.autocommit = False
+        try:
+            summary = run_fast_clean(
+                fc_conn,
+                dry_run=args.dry_run,
+                max_examples_domain=args.max_examples_domain,
+                max_examples_general=args.max_examples_general,
+                batch_size=args.batch_size_sql,
+                backup_path=Path(args.backup_path) if args.backup_path else None,
+            )
+        finally:
+            fc_conn.close()
+        elapsed = round(time.perf_counter() - t_start, 2)
+        print("\n=== Fast Clean Summary ===")
+        if isinstance(summary, dict):
+            for k, v in summary.items():
+                print(f"  {k}: {v}")
+        else:
+            print(f"  {summary}")
+        print(f"[Total Elapsed] {elapsed:.2f}s", flush=True)
+        if args.report_file:
+            rep_path = Path(args.report_file)
+            if not rep_path.is_absolute():
+                rep_path = Path.cwd() / rep_path
+            rep_path.parent.mkdir(parents=True, exist_ok=True)
+            rep_path.write_text(
+                json.dumps(
+                    {
+                        "meta": {
+                            "createdAt": utc_now(),
+                            "mode": "fast-clean",
+                            "dryRun": args.dry_run,
+                            "elapsedSec": elapsed,
+                        },
+                        "summary": summary,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            print(f"[Report] Saved fast-clean summary to {rep_path}", flush=True)
+        return 0
+
     nim = NimPool(api_keys=api_keys)
 
     if args.fetch_models or not args.apply_only:
@@ -2000,7 +2617,14 @@ def main() -> int:
                 if not args.generate_only:
                     for orig, fix, cid in chunk_results:
                         try:
-                            skey, ares, gprop = _apply_sql_item_tx(conn_stream, orig, fix, dry_run=args.dry_run)
+                            skey, ares, gprop = _apply_sql_item_tx(
+                                conn_stream,
+                                orig,
+                                fix,
+                                dry_run=args.dry_run,
+                                max_examples_domain=args.max_examples_domain,
+                                max_examples_general=args.max_examples_general,
+                            )
                             _record_pair_outcome(stream_by_pair, stream_totals, orig, gprop)
                             stream_stats[skey] += 1
                             if not args.dry_run:
@@ -2155,26 +2779,7 @@ def main() -> int:
                 print(f"[NIM Stage 1] Dispatching {len(batches)} batches ({len(audit_candidates)} terms) across {max(1, args.workers)} workers...", flush=True)
 
                 def run_batch(bidx: int, batch: list[dict[str, Any]]) -> None:
-                    payload = [
-                        {
-                            "termId": r["auditKey"],
-                            "text": r["text"],
-                            "cleanHint": r.get("clean_hint"),
-                            "detectedAnomalies": r.get("clean_reasons") or [],
-                            "lang": r["lang"],
-                            "targetLang": r.get("targetLang"),
-                            "partOfSpeech": r.get("partOfSpeech"),
-                            "gender": r.get("gender"),
-                            "article": r.get("article"),
-                            "plural": r.get("plural"),
-                            "level": r.get("level"),
-                            "script": r.get("script"),
-                            "lemma": r.get("lemma"),
-                            "primaryDomain": r.get("primaryDomain"),
-                            "definitions": r.get("definitions", [])[:4],
-                        }
-                        for r in batch
-                    ]
+                    payload = [_build_nim_payload_item(r) for r in batch]
                     user_prompt = "Audit language & 12-lang grammar for each entry. Return ONLY a JSON array:\n" + json.dumps(payload, ensure_ascii=False)
                     parsed, chan_id = nim.chat_json(SYSTEM_PROMPT, user_prompt)
                     if isinstance(parsed, dict):
@@ -2222,7 +2827,14 @@ def main() -> int:
                         break
 
                 try:
-                    skey, res, _ = _apply_sql_item_tx(conn, orig, prop, dry_run=args.dry_run)
+                    skey, res, _ = _apply_sql_item_tx(
+                        conn,
+                        orig,
+                        prop,
+                        dry_run=args.dry_run,
+                        max_examples_domain=args.max_examples_domain,
+                        max_examples_general=args.max_examples_general,
+                    )
                     stats[skey] += 1
 
                     if not args.dry_run:
